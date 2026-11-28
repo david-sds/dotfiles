@@ -215,22 +215,21 @@ MoveZoomLeft=MoveZoomRight
 MoveZoomUp=MoveZoomDown
 Switch One Desktop Down=Switch One Desktop Up
 Switch One Desktop to the Left=Switch One Desktop to the Right
-Switch One Desktop to the Right=Switch One Desktop to the Left
+Switch Window Down=Switch Window Up
 Switch Window Right=Switch Window Left
-Switch Window Up=Switch Window Down
+Switch to Next Screen=Switch to Previous Screen
 Switch to Previous Desktop=Switch to Next Desktop
-Switch to Previous Screen=Switch to Next Screen
 Switch to Screen Below=Switch to Screen Above
-Switch to Screen to the Right=Switch to Screen to the Left
+Switch to Screen to the Left=Switch to Screen to the Right
 Walk Through Windows=Walk Through Windows (Reverse)
 Walk Through Windows Alternative=Walk Through Windows Alternative (Reverse)
-Walk Through Windows of Current Application=Walk Through Windows of Current Application (Reverse)
+Walk Through Windows of Current Application (Reverse)=Walk Through Windows of Current Application
 Walk Through Windows of Current Application Alternative=Walk Through Windows of Current Application Alternative (Reverse)
 Window Lower=Window Raise
 Window One Desktop Down=Window One Desktop Up
-Window One Desktop to the Left=Window One Desktop to the Right
+Window One Desktop to the Right=Window One Desktop to the Left
 Window One Screen Up=Window One Screen Down
-Window One Screen to the Left=Window One Screen to the Right
+Window One Screen to the Right=Window One Screen to the Left
 Window Pack Right=Window Pack Left
 Window Pack Up=Window Pack Down
 Window Shrink Horizontal=Window Grow Horizontal
@@ -328,9 +327,6 @@ ShowOSD=Display\tCtrl+Alt+P
 
 [services][org.kde.plasma-systemmonitor.desktop]
 _launch=Ctrl+Alt\tCtrl+Alt+Del
-
-[services][systemsettings.desktop]
-kcm-screenlocker=none
 
 [services][thunar.desktop]
 _launch=Meta+E
