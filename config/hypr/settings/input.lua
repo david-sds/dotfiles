@@ -2,7 +2,7 @@ hl.config({
 	input = {
 		kb_layout = "br,br,us,us",
 		kb_variant = "nodeadkeys,,,intl",
-		kb_options = "compose:caps,grp:shifts_toggle",
+		kb_options = "compose:caps,grp:alt_shift_toggle",
 		kb_model = "",
 		kb_rules = "",
 		repeat_rate = 50,
