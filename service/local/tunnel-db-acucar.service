@@ -1,0 +1,21 @@
+# vim: syntax=toml
+# Túnel IAP até o Postgres do staging (acucar-db:5432) em localhost:15435.
+# Usa a conta logada no gcloud (~/.config/gcloud).
+[Unit]
+Description=Túnel IAP para o Postgres do staging (acucar-db -> localhost:15435)
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/gcloud compute start-iap-tunnel db-acucar 5432 \
+    --local-host-port=localhost:15433 \
+    --zone=us-east1-c \
+    --project=river-octagon-445615-p2
+Restart=on-failure
+RestartSec=10s
+
+[Install]
+WantedBy=default.target
