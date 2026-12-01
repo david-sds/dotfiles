@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+
+# Brings the staging DB IAP tunnels back after gcloud's periodic reauth
+# (Workspace session control) killed them: logs in again only if the current
+# token no longer refreshes, clears systemd's start-limit failure and restarts
+# both units. Safe to rerun.
+
+set -euo pipefail
+
+services=(tunnel-db-acucar.service tunnel-db-algodao.service)
+
+if ! gcloud auth print-access-token >/dev/null 2>&1; then
+  echo "Token do gcloud expirou, abrindo login..."
+  gcloud auth login
+fi
+
+systemctl --user reset-failed "${services[@]}" 2>/dev/null || true
+systemctl --user restart "${services[@]}"
+
+sleep 3
+systemctl --user --no-pager --lines=0 status "${services[@]}" || {
+  echo
+  echo "Algum túnel não subiu. Logs:"
+  for s in "${services[@]}"; do
+    journalctl --user -u "$s" -n 15 --no-pager -o cat
+  done
+  exit 1
+}
