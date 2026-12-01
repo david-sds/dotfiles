@@ -12,6 +12,10 @@ fi
 # Script session (exported: the binds read it at runtime)
 export SELF_SESSION=$(tmux display -p -t "$TMUX_PANE" '#{session_id}')
 
+# Optional session name: list only that session's panes
+ONLY="${1:-}"
+IN_SESSION="#{||:#{==:$ONLY,},#{==:#{session_name},$ONLY}}"
+
 # Row format
 TARGET_FORMAT='#{session_name}:#{window_index}.#{pane_index}'
 # Line break marker (unit separator): tmux rows are one line, tr makes it \n
@@ -28,8 +32,8 @@ IS_REVERSED='[ -n "$FZF_LIST_LABEL" ]'
 IS_WINDOWS='[ -n "$FZF_INPUT_LABEL" ]'
 
 # Pane list: all panes but this one, or windows (exported: --reload evals it inside fzf)
-export LIST_PANES="if $IS_WINDOWS; then tmux list-windows -a -F '$WINDOW_FORMAT' | sed 's/^\([^(]*([^)]*)\)$BREAK/\1 /'; \
-  else tmux list-panes -a -f '#{!=:#{pane_id},$TMUX_PANE}' -F '$LIST_FORMAT'; fi \
+export LIST_PANES="if $IS_WINDOWS; then tmux list-windows -a -f '$IN_SESSION' -F '$WINDOW_FORMAT' | sed 's/^\([^(]*([^)]*)\)$BREAK/\1 /'; \
+  else tmux list-panes -a -f '#{&&:#{!=:#{pane_id},$TMUX_PANE},$IN_SESSION}' -F '$LIST_FORMAT'; fi \
   | if $IS_REVERSED; then tac; else cat; fi \
   | tr '\n$BREAK' '\0\n'"
 
