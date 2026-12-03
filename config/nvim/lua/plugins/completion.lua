@@ -41,6 +41,7 @@ vim.pack.add({
 	"https://github.com/hrsh7th/cmp-cmdline",
 	"https://github.com/saadparwaiz1/cmp_luasnip",
 	"https://github.com/onsails/lspkind.nvim",
+	"https://github.com/f3fora/cmp-spell",
 })
 
 local cmp = require("cmp")
@@ -59,18 +60,15 @@ vim.api.nvim_create_autocmd({ "BufReadPost", "BufWritePost" }, {
 local cmp_enabled = true
 vim.keymap.set("n", "<leader>tc", function ()
   cmp_enabled = not cmp_enabled
-  if (not U.bloat) then
-    cmp_enabled = false
-  end
 end, {desc = "Toggles completion (nvim-cmp)"})
 
 local opts = {
 	enabled = function()
 		local context = require("cmp.config.context")
-    if not cmp_enabled then
-      return false
-    end
-    if context.in_treesitter_capture("comment") == true or context.in_syntax_group("Comment") then
+		if not cmp_enabled then
+			return false
+		end
+		if context.in_treesitter_capture("comment") == true or context.in_syntax_group("Comment") then
 			return false
 		end
 		return true
@@ -90,6 +88,7 @@ local opts = {
 		{ name = "nvim_lsp" },
 		{ name = "luasnip" },
 		{ name = "path" },
+		{ name = "spell" },
 		-- { name = "buffer" },
 	}),
 	formatting = {

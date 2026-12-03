@@ -83,6 +83,7 @@ require("conform").setup({
 		php = { "phpcbf" },
 		twig = { "djlint" },
 		qml = { "qmlformat" },
+		sql = { "sleek" },
 	},
 	format_on_save = function(bufnr)
 		if vim.g.disable_autoformat or vim.b[bufnr].disable_autoformat then
