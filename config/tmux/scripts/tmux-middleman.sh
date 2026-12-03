@@ -14,10 +14,18 @@
 #   peek NAME [LINES]        last lines of the window
 #   list                     windows and their state
 #   kill NAME                close the window
+#   serve NAME front|back DIR CMD
+#                            run a dev server in a pane right of the agent's pane,
+#                            fronts stacked on top, backends below
+#   unserve NAME [front|back]
+#                            close the window's server panes (all, or of one role)
 #   ask                      send tmux buffer "middleman" to the window "mm"
 #   menu CLIENT              menu on CLIENT (prefix a): m asks the middleman, 1-9 jump
 #                            to the agent windows from any session
 #   hook STATE               called by the agent's hooks: working, done, waiting, asking
+#
+# The agent runs in the window's left pane (@agent_primary); send, key and peek
+# always go there, whatever pane is active. Servers it starts live right of it.
 #
 # Each window keeps its status bar label in the window option @agent_state, so
 # a closed window leaves the bar with it.
@@ -73,9 +81,18 @@ hooks() {
 EOF
 }
 
+# The agent's pane: the one marked at spawn, else the window's first pane.
 target() {
   exists "$1" || die "no window $1 in $SESSION"
-  tmux display -p -t "=$SESSION:$1" '#{pane_id}' 2>/dev/null || die "no window $1 in $SESSION"
+  local panes
+  panes="$(tmux list-panes -t "=$SESSION:$1" -F '#{?@agent_primary,0,1} #{pane_index} #{pane_id}')"
+  sort -n <<<"$panes" | head -1 | cut -d' ' -f3
+}
+
+# Server panes of a window, top to bottom: "ROLE PANE_ID" per line.
+servers() {
+  tmux list-panes -t "=$SESSION:$1" -F '#{pane_top} #{?@agent_server,#{@agent_server},-} #{pane_id}' |
+    awk '$2 != "-"' | sort -n | cut -d' ' -f2-
 }
 
 exists() {
@@ -148,6 +165,7 @@ cmd_spawn() {
     t="$(tmux new-session "${args[@]}" -s "$SESSION" "$run")"
   fi
   tmux set -w -t "$t" automatic-rename off
+  tmux set -p -t "$t" @agent_primary 1
   set_state "$t" working
   if [[ -n $id ]]; then echo "resumed $t $id"; else echo "new $t"; fi
 }
@@ -171,6 +189,50 @@ cmd_list() {
   tmux list-windows -t "=$SESSION" -F '#{window_index} #{@agent_state}' | sed 's/#\[[^]]*\]//g'
 }
 
+# One column right of the agent: the first server splits it (40%), then a front
+# goes above the first backend (or below the last front) and a backend below the
+# last server, so fronts stay on top in start order and backends at the bottom.
+cmd_serve() {
+  local name="$1" role="$2" dir="$3" cmd="$4" list first_back last_front last split pane
+  [[ $role == front || $role == back ]] || die "role must be front or back"
+  [[ -d $dir ]] || die "no folder $dir"
+  list="$(servers "$name")"
+  first_back="$(awk '$1 == "back" {print $2; exit}' <<<"$list")"
+  last_front="$(awk '$1 == "front" {p = $2} END {print p}' <<<"$list")"
+  last="$(tail -1 <<<"$list" | cut -d' ' -f2)"
+  if [[ -z $list ]]; then split=(-h -l 40% -t "$(target "$name")")
+  elif [[ $role == front && -n $first_back ]]; then split=(-v -b -t "$first_back")
+  elif [[ $role == front ]]; then split=(-v -t "$last_front")
+  else split=(-v -t "$last"); fi
+  pane="$(tmux split-window -d -P -F '#{pane_id}' "${split[@]}" -c "$dir" \
+    "exec bash -ic $(printf '%q' "$cmd")")"
+  tmux set -p -t "$pane" @agent_server "$role"
+  tmux set -p -t "$pane" remain-on-exit on
+  tmux select-pane -t "$pane" -T "$role: $cmd"
+  even_servers "$name"
+  echo "$pane"
+}
+cmd_unserve() {
+  local role pane
+  while read -r role pane; do
+    [[ -n $pane && ( -z ${2:-} || $role == "$2" ) ]] && tmux kill-pane -t "$pane"
+  done < <(servers "$1")
+  even_servers "$1"
+}
+# Server column at 40% of the window, its panes at equal heights.
+even_servers() {
+  local panes n h i=0 pane
+  mapfile -t panes < <(servers "$1" | cut -d' ' -f2)
+  n=${#panes[@]}
+  ((n > 0)) || return 0
+  tmux resize-pane -t "${panes[0]}" -x 40%
+  h=$(( $(tmux display -p -t "${panes[0]}" '#{window_height}') / n ))
+  for pane in "${panes[@]}"; do
+    i=$((i + 1))
+    ((i < n)) && tmux resize-pane -t "$pane" -y "$h"
+  done
+  return 0
+}
 cmd_kill() {
   tmux kill-window -t "$(target "$1")"
 }
@@ -213,6 +275,6 @@ cmd_hook() {
 }
 
 case "${1:-}" in
-  spawn | find | name | send | key | peek | list | kill | ask | menu | hook) cmd="$1"; shift; "cmd_$cmd" "$@" ;;
-  *) sed -n '3,15p' "$SELF"; exit 1 ;;
+  spawn | find | name | send | key | peek | list | kill | serve | unserve | ask | menu | hook) cmd="$1"; shift; "cmd_$cmd" "$@" ;;
+  *) sed -n '3,20p' "$SELF"; exit 1 ;;
 esac
