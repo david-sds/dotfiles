@@ -41,7 +41,7 @@
 # `claude --settings "$(hooks)"`, so only agent windows report, and a window
 # opened before a hook change keeps the old set until it is respawned.
 #
-#   NAME~  cyan    working  UserPromptSubmit; PostToolUse on AskUserQuestion
+#   NAME~  cyan    working  UserPromptSubmit; PostToolUse (any tool: closes a box)
 #   NAME.  gray    done     Stop, last message is not a question
 #   NAME?  yellow  asking   Stop, one of the last 3 lines ends in "?";
 #                           PreToolUse on AskUserQuestion (multiple-choice box)
@@ -74,7 +74,7 @@ hooks() {
 {"hooks": {
   "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "bash $SELF hook working"}]}],
   "PreToolUse": [{"matcher": "AskUserQuestion", "hooks": [{"type": "command", "command": "bash $SELF hook asking"}]}],
-  "PostToolUse": [{"matcher": "AskUserQuestion", "hooks": [{"type": "command", "command": "bash $SELF hook working"}]}],
+  "PostToolUse": [{"hooks": [{"type": "command", "command": "bash $SELF hook working"}]}],
   "Stop": [{"hooks": [{"type": "command", "command": "bash $SELF hook done"}]}],
   "Notification": [{"matcher": "permission_prompt", "hooks": [{"type": "command", "command": "bash $SELF hook waiting"}]}]
 }}
@@ -170,8 +170,24 @@ cmd_spawn() {
   if [[ -n $id ]]; then echo "resumed $t $id"; else echo "new $t"; fi
 }
 
+# The user may be typing there: a client shows the window, or the agent's input
+# line (the last "❯" line) already has text.
+busy() {
+  local win line
+  win="$(tmux display -p -t "$1" '#{window_id}')"
+  tmux list-clients -F '#{window_id}' | grep -qx "$win" && return 0
+  # Claude pads the prompt marker with a no-break space.
+  line="$(tmux capture-pane -p -t "$1" | grep '^❯' | tail -1 | sed 's/^❯//; s/\xc2\xa0//g; s/[[:space:]]//g')"
+  [[ -n $line ]]
+}
+
+# A window in an approval or multiple-choice box (@agent_box) takes keystrokes as
+# choices: typed text could pick an option, so send refuses and key must be used.
 cmd_send() {
   local t; t="$(target "$1")"
+  [[ -z "$(tmux show -wv -t "$t" @agent_box 2>/dev/null)" ]] ||
+    die "$1 is in an approval or choice box; answer it with key, then send"
+  busy "$t" && die "$1: the user is in this window or has text in its prompt; not sending"
   tmux send-keys -t "$t" -l "$2"
   sleep 0.3  # an Enter right after a long paste gets swallowed
   tmux send-keys -t "$t" Enter
@@ -189,9 +205,10 @@ cmd_list() {
   tmux list-windows -t "=$SESSION" -F '#{window_index} #{@agent_state}' | sed 's/#\[[^]]*\]//g'
 }
 
-# One column right of the agent: the first server splits it (40%), then a front
+# One column right of the agent: the first server splits it (30%), then a front
 # goes above the first backend (or below the last front) and a backend below the
 # last server, so fronts stay on top in start order and backends at the bottom.
+# When the server stops (Ctrl-C, crash), the pane keeps a shell in its folder.
 cmd_serve() {
   local name="$1" role="$2" dir="$3" cmd="$4" list first_back last_front last split pane
   [[ $role == front || $role == back ]] || die "role must be front or back"
@@ -200,14 +217,13 @@ cmd_serve() {
   first_back="$(awk '$1 == "back" {print $2; exit}' <<<"$list")"
   last_front="$(awk '$1 == "front" {p = $2} END {print p}' <<<"$list")"
   last="$(tail -1 <<<"$list" | cut -d' ' -f2)"
-  if [[ -z $list ]]; then split=(-h -l 40% -t "$(target "$name")")
+  if [[ -z $list ]]; then split=(-h -l 30% -t "$(target "$name")")
   elif [[ $role == front && -n $first_back ]]; then split=(-v -b -t "$first_back")
   elif [[ $role == front ]]; then split=(-v -t "$last_front")
   else split=(-v -t "$last"); fi
   pane="$(tmux split-window -d -P -F '#{pane_id}' "${split[@]}" -c "$dir" \
-    "exec bash -ic $(printf '%q' "$cmd")")"
+    "exec bash -ic $(printf '%q' "$cmd; exec bash -i")")"
   tmux set -p -t "$pane" @agent_server "$role"
-  tmux set -p -t "$pane" remain-on-exit on
   tmux select-pane -t "$pane" -T "$role: $cmd"
   even_servers "$name"
   echo "$pane"
@@ -219,13 +235,13 @@ cmd_unserve() {
   done < <(servers "$1")
   even_servers "$1"
 }
-# Server column at 40% of the window, its panes at equal heights.
+# Server column at 30% of the window, its panes at equal heights.
 even_servers() {
   local panes n h i=0 pane
   mapfile -t panes < <(servers "$1" | cut -d' ' -f2)
   n=${#panes[@]}
   ((n > 0)) || return 0
-  tmux resize-pane -t "${panes[0]}" -x 40%
+  tmux resize-pane -t "${panes[0]}" -x 30%
   h=$(( $(tmux display -p -t "${panes[0]}" '#{window_height}') / n ))
   for pane in "${panes[@]}"; do
     i=$((i + 1))
@@ -270,6 +286,13 @@ asks_user() {
 cmd_hook() {
   local input state="$1"
   input="$(cat)"
+  # Called as waiting (permission) or asking (AskUserQuestion), a box is open;
+  # anything else (prompt, tool done, stop) means it closed.
+  if [[ $state == waiting || $state == asking ]]; then
+    tmux set -w -t "$TMUX_PANE" @agent_box 1
+  else
+    tmux set -wu -t "$TMUX_PANE" @agent_box
+  fi
   [[ $state == done ]] && asks_user "$input" && state=asking
   set_state "$TMUX_PANE" "$state"
 }
