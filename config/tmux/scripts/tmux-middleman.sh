@@ -42,16 +42,13 @@
 # opened before a hook change keeps the old set until it is respawned.
 #
 #   NAME~  cyan    working  UserPromptSubmit; PostToolUse (any tool: closes a box)
-#   NAME.  gray    done     Stop, last message is not a question
-#   NAME?  yellow  asking   Stop, one of the last 3 lines ends in "?";
-#                           PreToolUse on AskUserQuestion (multiple-choice box)
+#   NAME.  gray    done     Stop
+#   NAME?  yellow  asking   PreToolUse on AskUserQuestion (multiple-choice box)
 #   NAME!  yellow  waiting  Notification permission_prompt (tool approval box)
 #
-# Each hook runs `bash <this script> hook <state>` with the hook JSON on stdin;
-# `done` reads last_assistant_message (or the transcript_path tail) to decide
-# between done and asking.
+# Each hook runs `bash <this script> hook <state>` with the hook JSON on stdin.
 #
-# Another machine needs: tmux, jq, iconv, claude on PATH, this script linked at
+# Another machine needs: tmux, iconv, claude on PATH, this script linked at
 # ~/.config/tmux/scripts/, the status bar printing each window's @agent_state,
 # a "prefix a" binding that runs `menu '#{client_name}'`, a MouseDown1Status
 # binding that switches to the label's #{mouse_status_range}, and the env
@@ -273,19 +270,10 @@ cmd_menu() {
 }
 
 # A turn that ends asking the user something waits on a reply, not on a key.
-asks_user() {
-  local msg
-  msg="$(jq -r '.last_assistant_message // empty' <<<"$1")"
-  if [[ -z $msg ]]; then
-    local t; t="$(jq -r '.transcript_path // empty' <<<"$1")"
-    [[ -f $t ]] && msg="$(tail -n 50 "$t" | jq -rs '[.[] | select(.type=="assistant") | .message.content[]? | select(.type=="text") | .text] | last // empty')"
-  fi
-  grep -v '^[[:space:]]*$' <<<"$msg" | tail -n 3 | grep -q '?[[:space:]*_`)]*$'
-}
 
 cmd_hook() {
-  local input state="$1"
-  input="$(cat)"
+  local state="$1"
+  cat >/dev/null
   # Called as waiting (permission) or asking (AskUserQuestion), a box is open;
   # anything else (prompt, tool done, stop) means it closed.
   if [[ $state == waiting || $state == asking ]]; then
@@ -293,7 +281,6 @@ cmd_hook() {
   else
     tmux set -wu -t "$TMUX_PANE" @agent_box
   fi
-  [[ $state == done ]] && asks_user "$input" && state=asking
   set_state "$TMUX_PANE" "$state"
 }
 
