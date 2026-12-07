@@ -122,6 +122,8 @@ require("mason-tool-installer").setup({
 		"qmlls",
 		-- typst
 		"tinymist",
+		-- sql
+		"sleek",
 	},
 	auto_update = false,
 	run_on_start = true,
