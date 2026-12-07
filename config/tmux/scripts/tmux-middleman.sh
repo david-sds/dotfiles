@@ -14,6 +14,11 @@
 #   peek NAME [LINES]        last lines of the window
 #   list                     windows and their state
 #   kill NAME                close the window
+#   restart NAME PROMPT [SESSION_ID]
+#                            close and spawn again (picks up new hooks), resuming SESSION_ID
+#                            or the session titled NAME; whoever was viewing the
+#                            window is brought back to it. Called from inside the
+#                            window itself, it waits 20 s so the agent's turn ends
 #   serve NAME front|back DIR CMD
 #                            run a dev server in a pane right of the agent's pane,
 #                            fronts stacked on top, backends below
@@ -36,17 +41,22 @@
 #   MIDDLEMAN_PREFIXES     "c:card|cards t:ticket|chamado" turns "card 838" and
 #                          "Chamado 5304" into c838 and t5304
 #
-# Status bar states and the Claude Code hook that sets each one. The hooks are
-# not in ~/.claude/settings.json: spawn passes them per window with
-# `claude --settings "$(hooks)"`, so only agent windows report, and a window
-# opened before a hook change keeps the old set until it is respawned.
+# Status bar states and the Claude Code hook that sets each one. spawn passes the
+# hooks with `claude --settings "$(hooks)"`; the same set in ~/.claude/settings.json
+# also covers agents opened by hand (both firing is harmless). `hook` does nothing
+# outside the tmux session "middleman". Claude reads hooks only at start: an agent
+# started without them needs `restart`.
 #
 #   NAME~  cyan    working  UserPromptSubmit; PostToolUse (any tool: closes a box)
 #   NAME.  gray    done     Stop
 #   NAME?  yellow  asking   PreToolUse on AskUserQuestion (multiple-choice box)
-#   NAME!  yellow  waiting  Notification permission_prompt (tool approval box)
+#   NAME!  yellow  waiting  Notification permission_prompt (tool approval box;
+#                           only this type: idle sessions also notify after ~60s)
 #
-# Each hook runs `bash <this script> hook <state>` with the hook JSON on stdin.
+# Each hook runs `bash ~/.config/tmux/scripts/tmux-middleman.sh hook <state>`
+# with the hook JSON on stdin.
+#
+# The middleman's own window (mm) always comes first in list, menu and bar.
 #
 # Another machine needs: tmux, iconv, claude on PATH, this script linked at
 # ~/.config/tmux/scripts/, the status bar printing each window's @agent_state,
@@ -65,7 +75,6 @@ DIR="${MIDDLEMAN_DIR:-$PWD}"
 
 die() { echo "tmux-middleman: $*" >&2; exit 1; }
 
-# Notification only on permission_prompt: idle sessions also notify after ~60s.
 hooks() {
   cat <<EOF
 {"hooks": {
@@ -77,6 +86,7 @@ hooks() {
 }}
 EOF
 }
+
 
 # The agent's pane: the one marked at spawn, else the window's first pane.
 target() {
@@ -156,7 +166,9 @@ cmd_spawn() {
     -e "AGENT_NAME=$(title_of "$name")" -e "AGENT_PROMPT=$prompt" -e "AGENT_HOOKS=$(hooks)"
     -e "AGENT_RESUME=$resume")
   local run='exec bash -ic '\''exec claude $AGENT_RESUME -n "$AGENT_NAME" --settings "$AGENT_HOOKS" "$AGENT_PROMPT"'\'''
-  if tmux has-session -t "=$SESSION" 2>/dev/null; then
+  if tmux has-session -t "=$SESSION" 2>/dev/null && [[ $name == "$SELF_WINDOW" ]]; then
+    t="$(tmux new-window "${args[@]}" -b -t "=$SESSION:^" "$run")"
+  elif tmux has-session -t "=$SESSION" 2>/dev/null; then
     t="$(tmux new-window "${args[@]}" -t "=$SESSION:" "$run")"
   else
     t="$(tmux new-session "${args[@]}" -s "$SESSION" "$run")"
@@ -198,8 +210,14 @@ cmd_peek() {
   tmux capture-pane -p -J -t "$(target "$1")" -S -300 | grep -v '^\s*$' | tail -n "${2:-40}"
 }
 
+# "INDEX ID LABEL" per labeled window, the middleman first.
+windows() {
+  tmux list-windows -t "=$SESSION" -F $'#{window_index}\t#{window_id}\t#{@agent_state}\t#{window_name}' 2>/dev/null |
+    awk -F'\t' -v OFS='\t' -v me="$SELF_WINDOW" '$3 != "" {print ($4 == me ? 0 : 1), $1, $2, $3}' | sort -k1,1n -k2,2n | cut -f2-
+}
+
 cmd_list() {
-  tmux list-windows -t "=$SESSION" -F '#{window_index} #{@agent_state}' | sed 's/#\[[^]]*\]//g'
+  windows | cut -f1,3 | tr '\t' ' ' | sed 's/#\[[^]]*\]//g'
 }
 
 # One column right of the agent: the first server splits it (30%), then a front
@@ -250,6 +268,23 @@ cmd_kill() {
   tmux kill-window -t "$(target "$1")"
 }
 
+# Runs from tmux (run-shell -b), so it outlives the window it closes.
+cmd_restart() {
+  local name="$1" wait=0 env
+  [[ $(tmux display -p -t "${TMUX_PANE:-none}" '#{window_name}' 2>/dev/null) == "$name" ]] && wait=20
+  env="MIDDLEMAN_DIR=$(printf '%q' "$DIR") MIDDLEMAN_PREFIXES=$(printf '%q' "${MIDDLEMAN_PREFIXES:-}")"
+  tmux run-shell -b "sleep $wait; $env bash $(printf '%q ' "$SELF" _restart "$@") >/dev/null 2>&1"
+  echo "restarting $name in ${wait}s"
+}
+cmd__restart() {
+  local name="$1" win clients t
+  win="$(tmux display -p -t "$(target "$name")" '#{window_id}')"
+  clients="$(tmux list-clients -F '#{client_name} #{window_id}' | awk -v w="$win" '$2 == w {print $1}')"
+  tmux kill-window -t "$win"
+  t="$(cmd_spawn "$1" "$2" "$DIR" "${3:-}" | awk '{print $2}')"
+  while read -r c; do [[ -n $c ]] && tmux switch-client -c "$c" -t "$t"; done <<<"$clients"
+}
+
 cmd_ask() {
   local text; text="$(tmux show-buffer -b middleman)"
   [[ -n ${MIDDLEMAN_DIR:-} ]] || DIR="$(tmux display -p '#{pane_current_path}')"
@@ -260,12 +295,11 @@ cmd_ask() {
 cmd_menu() {
   local args=() i=0 id label key
   args+=("Ask middleman" m "command-prompt -p 'Ask middleman:' { set-buffer -b middleman '%%%' ; run-shell -b 'bash $SELF ask' }" "")
-  while IFS=$'\t' read -r id label; do
-    [[ -n $label ]] || continue
+  while IFS=$'\t' read -r _ id label; do
     i=$((i + 1)) key=""
     ((i > 9)) || key=$i
     args+=("$label" "$key" "switch-client -t $id")
-  done < <(tmux list-windows -t "=$SESSION" -F $'#{window_id}\t#{@agent_state}' 2>/dev/null)
+  done < <(windows)
   tmux display-menu -c "$1" -T '#[align=centre]Agents' -x C -y C "${args[@]}"
 }
 
@@ -274,6 +308,7 @@ cmd_menu() {
 cmd_hook() {
   local state="$1"
   cat >/dev/null
+  [[ -n ${TMUX_PANE:-} && $(tmux display -p -t "$TMUX_PANE" '#{session_name}' 2>/dev/null) == "$SESSION" ]] || return 0
   # Called as waiting (permission) or asking (AskUserQuestion), a box is open;
   # anything else (prompt, tool done, stop) means it closed.
   if [[ $state == waiting || $state == asking ]]; then
@@ -285,6 +320,6 @@ cmd_hook() {
 }
 
 case "${1:-}" in
-  spawn | find | name | send | key | peek | list | kill | serve | unserve | ask | menu | hook) cmd="$1"; shift; "cmd_$cmd" "$@" ;;
+  spawn | find | name | send | key | peek | list | kill | restart | _restart | serve | unserve | ask | menu | hook) cmd="$1"; shift; "cmd_$cmd" "$@" ;;
   *) sed -n '3,20p' "$SELF"; exit 1 ;;
 esac
