@@ -7,6 +7,7 @@
 #                            past session with that title, else start a new agent;
 #                            the resumed session takes NAME as its title
 #   find NAME [DIR]          "open TARGET", "resume SESSION_ID" or nothing
+#   session NAME [DIR]       id of the past session titled NAME
 #   name TEXT                canonical name: <prefix><id> by MIDDLEMAN_PREFIXES,
 #                            else the text as a slug
 #   send NAME TEXT           type TEXT into the window and press Enter
@@ -14,6 +15,9 @@
 #   peek NAME [LINES]        last lines of the window
 #   list                     windows and their state
 #   kill NAME                close the window
+#   adopt WINDOW NAME        list a window the user opened in the session by hand:
+#                            rename it, mark its first pane as the agent's, set the
+#                            item URL and the done state (the hooks take over from there)
 #   restart NAME PROMPT [SESSION_ID]
 #                            close and spawn again (picks up new hooks), resuming SESSION_ID
 #                            or the session titled NAME; whoever was viewing the
@@ -25,19 +29,26 @@
 #   unserve NAME [front|back]
 #                            close the window's server panes (all, or of one role)
 #   ask                      send tmux buffer "middleman" to the window "mm"
-#   menu CLIENT              menu on CLIENT (prefix a): m asks the middleman, 1-9 jump
+#   menu CLIENT              menu on CLIENT (prefix a): m asks the middleman, o opens
+#                            the current window's item page, 1-9 jump
 #                            to the agent windows from any session
 #   hook STATE               called by the agent's hooks: working, done, waiting, asking
 #
 # The agent runs in the window's left pane (@agent_primary); send, key and peek
 # always go there, whatever pane is active. Servers it starts live right of it.
+# When the agent exits, the pane keeps a shell whose history (Up, Enter) resumes
+# the same session, so closing claude does not close the window.
 #
 # Each window keeps its status bar label in the window option @agent_state, so
 # a closed window leaves the bar with it.
 #
 # Project specifics come from the caller's environment, set by the project profile:
 #   MIDDLEMAN_DIR          folder of new agents and of "mm" (default: the
-#                          caller's folder; for ask, the active pane's folder)
+#                          caller's folder; for ask, the folder of the last mm,
+#                          kept in ~/.local/state/tmux-middleman/mm-dir)
+#   MIDDLEMAN_URLS         "c:https://x/cards/ t:https://x/tickets/": spawn keeps
+#                          the item page of c838 / t5304 in @agent_url, and the
+#                          menu's "o" opens it in the browser
 #   MIDDLEMAN_PREFIXES     "c:card|cards t:ticket|chamado" turns "card 838" and
 #                          "Chamado 5304" into c838 and t5304
 #
@@ -72,6 +83,8 @@ SESSION=middleman
 # The middleman's own window is "mm"; its Claude session is titled in full.
 SELF_WINDOW=mm SELF_TITLE=middleman
 DIR="${MIDDLEMAN_DIR:-$PWD}"
+# Folder of the last mm, for ask without a profile env.
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/tmux-middleman/mm-dir"
 
 die() { echo "tmux-middleman: $*" >&2; exit 1; }
 
@@ -119,6 +132,14 @@ cmd_name() {
   iconv -f utf-8 -t ascii//TRANSLIT <<<"$s" | sed -E 's/[^a-z0-9]+/-/g; s/^-+|-+$//g'
 }
 
+item_url() {
+  local rule
+  for rule in ${MIDDLEMAN_URLS:-}; do
+    [[ $1 =~ ^${rule%%:*}([0-9]+)$ ]] && { echo "${rule#*:}${BASH_REMATCH[1]}"; return; }
+  done
+  return 0
+}
+
 title_of() { if [[ $1 == "$SELF_WINDOW" ]]; then echo "$SELF_TITLE"; else echo "$1"; fi; }
 
 # Claude keeps transcripts per directory; a session's title is its last custom-title line.
@@ -132,6 +153,8 @@ past_session() {
   done < <(ls -t "$proj"/*.jsonl 2>/dev/null)
   return 0
 }
+
+cmd_session() { past_session "$(cmd_name "$1")" "${2:-}"; }
 
 cmd_find() {
   local name id
@@ -154,6 +177,39 @@ set_state() {
   tmux list-clients -F '#{client_name}' | xargs -rI{} tmux refresh-client -S -t {}
 }
 
+# Told to every agent but mm: requests that belong to the middleman go to it.
+handoff() {
+  cat <<EOF
+You run in the tmux window "$1" of the session "$SESSION", one of several agent
+windows coordinated by the middleman agent in the window "$SELF_WINDOW". Your scope is
+this window's item. When the user asks for something that belongs to the middleman
+(open, close, restart or list agent sessions or windows, the status of other
+sessions, relay a message to another window, start work on another card or ticket,
+the agents menus, the status bar or this tmux setup), do not do it yourself: forward
+the request verbatim with
+  bash $SELF send $SELF_WINDOW "[from $1] <the user's request>"
+and tell the user in one line that the middleman got it. If that command fails,
+tell the user to ask the middleman (prefix a, then m).
+EOF
+}
+
+# The window's program: the agent, then a shell in the same pane whose history
+# holds the command that resumes the same session (Up, Enter).
+cmd__run() {
+  export AGENT_HANDOFF=""
+  [[ $AGENT_NAME == "$SELF_TITLE" ]] || AGENT_HANDOFF="$(handoff "$AGENT_NAME")"
+  claude $AGENT_RESUME -n "$AGENT_NAME" --settings "$AGENT_HOOKS" --append-system-prompt "$AGENT_HANDOFF" "$AGENT_PROMPT" || true
+  local rc again
+  again="claude --resume \"\$(bash $(printf '%q' "$SELF") session $(printf '%q' "$AGENT_NAME"))\" -n \"\$AGENT_NAME\" --settings \"\$AGENT_HOOKS\" --append-system-prompt \"\$AGENT_HANDOFF\""
+  rc="$(mktemp)"
+  {
+    echo '[ -f ~/.bashrc ] && . ~/.bashrc'
+    printf 'history -s %q\n' "$again"
+    printf 'rm -f %q\n' "$rc"
+  } >"$rc"
+  exec bash --rcfile "$rc" -i
+}
+
 cmd_spawn() {
   local name prompt="$2" dir="${3:-$DIR}" t id="${4:-}" resume=""
   name="$(cmd_name "$1")"
@@ -165,7 +221,7 @@ cmd_spawn() {
   local args=(-d -P -F '#{session_name}:#{window_index}' -n "$name" -c "$dir"
     -e "AGENT_NAME=$(title_of "$name")" -e "AGENT_PROMPT=$prompt" -e "AGENT_HOOKS=$(hooks)"
     -e "AGENT_RESUME=$resume")
-  local run='exec bash -ic '\''exec claude $AGENT_RESUME -n "$AGENT_NAME" --settings "$AGENT_HOOKS" "$AGENT_PROMPT"'\'''
+  local run="exec bash -ic $(printf '%q' "exec bash $(printf '%q' "$SELF") _run")"
   if tmux has-session -t "=$SESSION" 2>/dev/null && [[ $name == "$SELF_WINDOW" ]]; then
     t="$(tmux new-window "${args[@]}" -b -t "=$SESSION:^" "$run")"
   elif tmux has-session -t "=$SESSION" 2>/dev/null; then
@@ -175,16 +231,20 @@ cmd_spawn() {
   fi
   tmux set -w -t "$t" automatic-rename off
   tmux set -p -t "$t" @agent_primary 1
+  if [[ $name == "$SELF_WINDOW" ]]; then mkdir -p "${STATE%/*}"; echo "$dir" >"$STATE"; fi
+  local url; url="$(item_url "$name")"
+  [[ -z $url ]] || tmux set -w -t "$t" @agent_url "$url"
   set_state "$t" working
   if [[ -n $id ]]; then echo "resumed $t $id"; else echo "new $t"; fi
 }
 
 # The user may be typing there: a client shows the window, or the agent's input
-# line (the last "❯" line) already has text.
+# line (the last "❯" line) already has text. With "typed", only the text counts:
+# ask comes from the user, who may be looking at mm.
 busy() {
   local win line
   win="$(tmux display -p -t "$1" '#{window_id}')"
-  tmux list-clients -F '#{window_id}' | grep -qx "$win" && return 0
+  [[ ${2:-} == typed ]] || ! tmux list-clients -F '#{window_id}' | grep -qx "$win" || return 0
   # Claude pads the prompt marker with a no-break space.
   line="$(tmux capture-pane -p -t "$1" | grep '^❯' | tail -1 | sed 's/^❯//; s/\xc2\xa0//g; s/[[:space:]]//g')"
   [[ -n $line ]]
@@ -196,7 +256,7 @@ cmd_send() {
   local t; t="$(target "$1")"
   [[ -z "$(tmux show -wv -t "$t" @agent_box 2>/dev/null)" ]] ||
     die "$1 is in an approval or choice box; answer it with key, then send"
-  busy "$t" && die "$1: the user is in this window or has text in its prompt; not sending"
+  busy "$t" "${3:-}" && die "$1: the user is in this window or has text in its prompt; not sending"
   tmux send-keys -t "$t" -l "$2"
   sleep 0.3  # an Enter right after a long paste gets swallowed
   tmux send-keys -t "$t" Enter
@@ -264,6 +324,16 @@ even_servers() {
   done
   return 0
 }
+cmd_adopt() {
+  local win="=$SESSION:$1" name="$2" pane url
+  pane="$(tmux display -p -t "$win.0" '#{pane_id}')" || die "no window $1 in $SESSION"
+  tmux rename-window -t "$win" "$name"
+  tmux set -w -t "$win" automatic-rename off
+  tmux set -p -t "$pane" @agent_primary 1
+  url="$(item_url "$name")"
+  [[ -z $url ]] || tmux set -w -t "$win" @agent_url "$url"
+  set_state "$pane" done
+}
 cmd_kill() {
   tmux kill-window -t "$(target "$1")"
 }
@@ -272,7 +342,7 @@ cmd_kill() {
 cmd_restart() {
   local name="$1" wait=0 env
   [[ $(tmux display -p -t "${TMUX_PANE:-none}" '#{window_name}' 2>/dev/null) == "$name" ]] && wait=20
-  env="MIDDLEMAN_DIR=$(printf '%q' "$DIR") MIDDLEMAN_PREFIXES=$(printf '%q' "${MIDDLEMAN_PREFIXES:-}")"
+  env="MIDDLEMAN_DIR=$(printf '%q' "$DIR") MIDDLEMAN_PREFIXES=$(printf '%q' "${MIDDLEMAN_PREFIXES:-}") MIDDLEMAN_URLS=$(printf '%q' "${MIDDLEMAN_URLS:-}")"
   tmux run-shell -b "sleep $wait; $env bash $(printf '%q ' "$SELF" _restart "$@") >/dev/null 2>&1"
   echo "restarting $name in ${wait}s"
 }
@@ -286,21 +356,44 @@ cmd__restart() {
 }
 
 cmd_ask() {
-  local text; text="$(tmux show-buffer -b middleman)"
-  [[ -n ${MIDDLEMAN_DIR:-} ]] || DIR="$(tmux display -p '#{pane_current_path}')"
+  local text out; text="$(tmux show-buffer -b middleman)"
+  # Without a profile env, mm starts where it last ran (never in a folder Claude
+  # has to ask to trust), else in the active pane's folder.
+  if [[ -z ${MIDDLEMAN_DIR:-} ]]; then
+    DIR="$(cat "$STATE" 2>/dev/null || true)"
+    [[ -d $DIR ]] || DIR="$(tmux display -p '#{pane_current_path}')"
+  fi
   tmux delete-buffer -b middleman
-  if exists "$SELF_WINDOW"; then cmd_send "$SELF_WINDOW" "$text"; else cmd_spawn "$SELF_WINDOW" "/middleman $text" >/dev/null; fi
+  if exists "$SELF_WINDOW"; then
+    out="$(cmd_send "$SELF_WINDOW" "$text" typed 2>&1)" || tmux display-message "$out"
+  else
+    cmd_spawn "$SELF_WINDOW" "/middleman $text" >/dev/null
+    tmux display-message "middleman: starting in $DIR"
+  fi
 }
 
 cmd_menu() {
-  local args=() i=0 id label key
-  args+=("Ask middleman" m "command-prompt -p 'Ask middleman:' { set-buffer -b middleman '%%%' ; run-shell -b 'bash $SELF ask' }" "")
+  local args=() i=0 id label key cur name url plain
+  cur="$(tmux display -p -c "$1" '#{window_id}')"
+  name="$(tmux display -p -c "$1" '#{window_name}')"
+  url="$(tmux display -p -c "$1" '#{@agent_url}')"
+  args+=("-Middleman" "" "")
+  args+=("Ask" m "command-prompt -p 'Ask middleman:' { set-buffer -b middleman '%%%' ; run-shell -b 'bash $SELF ask' }")
+  if [[ -n $url ]]; then
+    args+=("" "-This window: $name" "" "")
+    args+=("Open item in browser" o "run-shell -b 'xdg-open $(printf '%q' "$url") >/dev/null 2>&1'")
+  fi
+  args+=("" "-Go to" "" "")
   while IFS=$'\t' read -r _ id label; do
     i=$((i + 1)) key=""
     ((i > 9)) || key=$i
+    label="${label%% }"
+    [[ $id == "$cur" ]] && label="$label <"
+    plain="$(sed 's/#\[[^]]*\]//g' <<<"$label")"
+    ((${#plain} >= 16)) || label="$label$(printf '%*s' $((16 - ${#plain})) '')"
     args+=("$label" "$key" "switch-client -t $id")
   done < <(windows)
-  tmux display-menu -c "$1" -T '#[align=centre]Agents' -x C -y C "${args[@]}"
+  tmux display-menu -c "$1" -T '#[align=centre]Agents' -x C -y C -- "${args[@]}"
 }
 
 # A turn that ends asking the user something waits on a reply, not on a key.
@@ -320,6 +413,6 @@ cmd_hook() {
 }
 
 case "${1:-}" in
-  spawn | find | name | send | key | peek | list | kill | restart | _restart | serve | unserve | ask | menu | hook) cmd="$1"; shift; "cmd_$cmd" "$@" ;;
+  spawn | find | name | send | key | peek | list | kill | restart | _restart | _run | session | serve | unserve | ask | menu | hook | adopt) cmd="$1"; shift; "cmd_$cmd" "$@" ;;
   *) sed -n '3,20p' "$SELF"; exit 1 ;;
 esac
