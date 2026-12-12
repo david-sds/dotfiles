@@ -64,6 +64,12 @@ vim.keymap.set("n", "<leader>yr", function()
 	U.vim.copy_buffer_line(U.vim.position_scope.ROOT)
 end, { desc = "Copy cursor position" })
 
+-- Multi cursors
+local mc_ns = vim.api.nvim_create_namespace('nvim.multicursor')
+vim.keymap.set('n', '<Esc>', function()
+  vim.api.nvim_buf_clear_namespace(0, mc_ns, 0, -1)
+end, { desc = 'Clear multicursors' })
+
 -- Custom utilities
 vim.keymap.set("n", "<leader>l", "<CMD>nohlsearch<CR>", { desc = "Clear search highlights" })
 vim.keymap.set("v", "<leader>p", '"_dP', { desc = "Replaces without losing copy register" })
