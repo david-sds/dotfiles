@@ -1,0 +1,9 @@
+[76a98c35-8089-4b22-b779-baa8164f28d4]
+Description=Alacritty
+size=1440,900
+sizerule=3
+wmclass=Alacritty
+wmclassmatch=1
+
+[General]
+Order=76a98c35-8089-4b22-b779-baa8164f28d4
