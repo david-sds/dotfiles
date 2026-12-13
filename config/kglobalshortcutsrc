@@ -212,30 +212,30 @@ view_zoom_out=Meta+-,Meta+-,Zoom Out
 Cycle Overview Opposite=Cycle Overview
 Increase Opacity=Decrease Opacity
 MoveZoomDown=MoveZoomUp
-MoveZoomLeft=MoveZoomRight
-Switch One Desktop Down=Switch One Desktop Up
+MoveZoomRight=MoveZoomLeft
+Switch One Desktop Up=Switch One Desktop Down
 Switch One Desktop to the Right=Switch One Desktop to the Left
 Switch Window Down=Switch Window Up
 Switch Window Left=Switch Window Right
-Switch to Next Desktop=Switch to Previous Desktop
-Switch to Previous Screen=Switch to Next Screen
+Switch to Next Screen=Switch to Previous Screen
+Switch to Previous Desktop=Switch to Next Desktop
 Switch to Screen Below=Switch to Screen Above
 Switch to Screen to the Left=Switch to Screen to the Right
 Walk Through Windows (Reverse)=Walk Through Windows
-Walk Through Windows Alternative (Reverse)=Walk Through Windows Alternative
+Walk Through Windows Alternative=Walk Through Windows Alternative (Reverse)
 Walk Through Windows of Current Application=Walk Through Windows of Current Application (Reverse)
-Walk Through Windows of Current Application Alternative (Reverse)=Walk Through Windows of Current Application Alternative
-Window Grow Vertical=Window Shrink Vertical
+Walk Through Windows of Current Application Alternative=Walk Through Windows of Current Application Alternative (Reverse)
+Window Grow Horizontal=Window Shrink Horizontal
+Window Lower=Window Raise
 Window One Desktop Up=Window One Desktop Down
-Window One Desktop to the Right=Window One Desktop to the Left
+Window One Desktop to the Left=Window One Desktop to the Right
 Window One Screen Up=Window One Screen Down
-Window One Screen to the Left=Window One Screen to the Right
+Window One Screen to the Right=Window One Screen to the Left
 Window Pack Down=Window Pack Up
-Window Pack Left=Window Pack Right
-Window Raise=Window Lower
-Window Shrink Horizontal=Window Grow Horizontal
-Window to Next Desktop=Window to Previous Desktop
-Window to Previous Screen=Window to Next Screen
+Window Pack Right=Window Pack Left
+Window Shrink Vertical=Window Grow Vertical
+Window to Next Screen=Window to Previous Screen
+Window to Previous Desktop=Window to Next Desktop
 view_zoom_in=view_zoom_out
 
 [mediacontrol]
@@ -304,7 +304,7 @@ manage activities=Meta+A,Meta+Q,Show Activity Switcher
 move active task to left=Meta+Ctrl+Shift+PgUp,Meta+Ctrl+Shift+PgUp,Move Active Task Manager Entry Backward
 move active task to right=Meta+Ctrl+Shift+PgDown,Meta+Ctrl+Shift+PgDown,Move Active Task Manager Entry Forward
 next activity=none,none,Walk through activities
-previous activity=Meta+Shift+A,none,Walk through activities (Reverse)
+previous activity=none,none,Walk through activities (Reverse)
 repeat_action=none,none,Manually Invoke Action on Current Clipboard
 show dashboard=Ctrl+F12,Ctrl+F12,Show Desktop
 show-barcode=none,none,Show Barcode…
@@ -315,6 +315,18 @@ toggle do not disturb=none,none,Toggle do not disturb
 
 [services][Alacritty.desktop]
 New=Ctrl+Alt+T
+
+[services][net.local.alacritty-2.desktop]
+_launch=Meta+Shift+B
+
+[services][net.local.alacritty-3.desktop]
+_launch=Meta+Shift+A
+
+[services][net.local.alacritty-4.desktop]
+_launch=Meta+Shift+S
+
+[services][net.local.alacritty.desktop]
+_launch=Meta+Shift+W
 
 [services][org.kde.konsole.desktop]
 _launch=none
@@ -327,6 +339,9 @@ ShowOSD=Display\tCtrl+Alt+P
 
 [services][org.kde.plasma-systemmonitor.desktop]
 _launch=Ctrl+Alt\tCtrl+Alt+Del
+
+[services][org.kde.spectacle.desktop]
+_launch=Print
 
 [services][thunar.desktop]
 _launch=Meta+E
