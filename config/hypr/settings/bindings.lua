@@ -38,10 +38,10 @@ hl.bind("SUPER + RETURN", hl.dsp.exec_cmd(G.terminal))
 hl.bind("SUPER + E", hl.dsp.exec_cmd(G.fileManager))
 hl.bind("SUPER + B", hl.dsp.exec_cmd(G.browser))
 hl.bind("SUPER + C", hl.dsp.exec_cmd("pkill hyprpicker || hyprpicker -a"))
-hl.bind("SUPER + SHIFT + B", hl.dsp.exec_cmd("open-floating-tui " .. G.bluetooth))
-hl.bind("SUPER + SHIFT + W", hl.dsp.exec_cmd("open-floating-tui " .. G.wifi))
-hl.bind("SUPER + SHIFT + A", hl.dsp.exec_cmd("open-floating-tui " .. G.audio))
-hl.bind("SUPER + SHIFT + S", hl.dsp.exec_cmd("open-floating-tui " .. G.system))
+hl.bind("SUPER + SHIFT + B", hl.dsp.exec_cmd("open-floating-tui " .. G.bluetooth)) -- bluetui
+hl.bind("SUPER + SHIFT + W", hl.dsp.exec_cmd("open-floating-tui " .. G.wifi)) -- impala
+hl.bind("SUPER + SHIFT + A", hl.dsp.exec_cmd("open-floating-tui " .. G.audio)) -- wiremix
+hl.bind("SUPER + SHIFT + S", hl.dsp.exec_cmd("open-floating-tui " .. G.system)) -- btop
 
 hl.bind("SUPER + ESCAPE", hl.dsp.exec_cmd("walker-powermenu"))
 
