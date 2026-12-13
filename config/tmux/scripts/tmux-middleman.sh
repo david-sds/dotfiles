@@ -37,7 +37,7 @@
 # The agent runs in the window's left pane (@agent_primary); send, key and peek
 # always go there, whatever pane is active. Servers it starts live right of it.
 # When the agent exits, the pane keeps a shell whose history (Up, Enter) resumes
-# the same session, so closing claude does not close the window.
+# the same session, so closing the agent does not close the window.
 #
 # Each window keeps its status bar label in the window option @agent_state, so
 # a closed window leaves the bar with it.
@@ -51,12 +51,14 @@
 #                          menu's "o" opens it in the browser
 #   MIDDLEMAN_PREFIXES     "c:card|cards t:ticket|chamado" turns "card 838" and
 #                          "Chamado 5304" into c838 and t5304
+#   MIDDLEMAN_AGENT        backend for new sessions and lookups (default: opencode)
 #
-# Status bar states and the Claude Code hook that sets each one. spawn passes the
-# hooks with `claude --settings "$(hooks)"`; the same set in ~/.claude/settings.json
-# also covers agents opened by hand (both firing is harmless). `hook` does nothing
-# outside the tmux session "middleman". Claude reads hooks only at start: an agent
-# started without them needs `restart`.
+# Status bar states and the Claude Code hook that sets each one. spawn hands the
+# hooks to the `agent` wrapper as AGENT_HOOKS, which passes them as `--settings`;
+# the same set in ~/.claude/settings.json also covers agents opened by hand (both
+# firing is harmless). `hook` does nothing outside the tmux session "middleman".
+# Claude reads hooks only at start: an agent started without them needs `restart`.
+# opencode has no hook flag, so its windows start "done" and never update.
 #
 #   NAME~  cyan    working  UserPromptSubmit; PostToolUse (any tool: closes a box)
 #   NAME.  gray    done     Stop
@@ -69,20 +71,23 @@
 #
 # The middleman's own window (mm) always comes first in list, menu and bar.
 #
-# Another machine needs: tmux, iconv, claude on PATH, this script linked at
-# ~/.config/tmux/scripts/, the status bar printing each window's @agent_state,
-# a "prefix a" binding that runs `menu '#{client_name}'`, a MouseDown1Status
-# binding that switches to the label's #{mouse_status_range}, and the env
-# the agents need (API keys...) exported in ~/.bashrc: windows start claude
-# through `bash -ic`, because tmux does not carry the user's env.
+# Another machine needs: tmux, iconv, the `agent` wrapper and its CLI (claude or
+# opencode) on PATH, this script linked at ~/.config/tmux/scripts/, the status bar
+# printing each window's @agent_state, a "prefix a" binding that runs
+# `menu '#{client_name}'`, a MouseDown1Status binding that switches to the label's
+# #{mouse_status_range}, and the env the agents need (API keys...) exported in
+# ~/.bashrc: windows start the agent through `bash -ic`, because tmux does not
+# carry the user's env.
 
 set -euo pipefail
 
 SELF="$(readlink -f "$0")"
 SESSION=middleman
-# The middleman's own window is "mm"; its Claude session is titled in full.
+# The middleman's own window is "mm"; its agent session is titled in full.
 SELF_WINDOW=mm SELF_TITLE=middleman
 DIR="${MIDDLEMAN_DIR:-$PWD}"
+# Backend for new sessions and lookups: any AGENT the wrapper knows.
+AGENT="${MIDDLEMAN_AGENT:-opencode}"
 # Folder of the last mm, for ask without a profile env.
 STATE="${XDG_STATE_HOME:-$HOME/.local/state}/tmux-middleman/mm-dir"
 
@@ -116,7 +121,7 @@ servers() {
 }
 
 exists() {
-  tmux list-windows -t "=$SESSION" -F '#{window_name}' 2>/dev/null | grep -qx "$1"
+  tmux list-windows -t "=$SESSION" -F '#{window_name}' 2>/dev/null | grep -qxF "$1"
 }
 
 # With "c:card|cards": "card 838 review", "C838", "c-838" -> c838. The prefix itself
@@ -142,17 +147,8 @@ item_url() {
 
 title_of() { if [[ $1 == "$SELF_WINDOW" ]]; then echo "$SELF_TITLE"; else echo "$1"; fi; }
 
-# Claude keeps transcripts per directory; a session's title is its last custom-title line.
-past_session() {
-  local name="$1" dir="${2:-$DIR}" f title
-  local proj="$HOME/.claude/projects/$(sed 's/[^a-zA-Z0-9]/-/g' <<<"$dir")"
-  [[ -d $proj ]] || return 0
-  while read -r f; do
-    title="$(grep -o '"customTitle":"[^"]*"' "$f" | tail -1 | cut -d'"' -f4)"
-    [[ -n $title && "$(cmd_name "$title")" == "$(cmd_name "$(title_of "$name")")" ]] && { basename "$f" .jsonl; return; }
-  done < <(ls -t "$proj"/*.jsonl 2>/dev/null)
-  return 0
-}
+# The wrapper knows where each backend keeps its sessions; hand it the title.
+past_session() { AGENT_BACKEND="$AGENT" agent session-id "$(title_of "$1")" "${2:-$DIR}"; }
 
 cmd_session() { past_session "$(cmd_name "$1")" "${2:-}"; }
 
@@ -196,31 +192,30 @@ EOF
 # The window's program: the agent, then a shell in the same pane whose history
 # holds the command that resumes the same session (Up, Enter).
 cmd__run() {
-  export AGENT_HANDOFF=""
-  [[ $AGENT_NAME == "$SELF_TITLE" ]] || AGENT_HANDOFF="$(handoff "$AGENT_NAME")"
-  claude $AGENT_RESUME -n "$AGENT_NAME" --settings "$AGENT_HOOKS" --append-system-prompt "$AGENT_HANDOFF" "$AGENT_PROMPT" || true
-  local rc again
-  again="claude --resume \"\$(bash $(printf '%q' "$SELF") session $(printf '%q' "$AGENT_NAME"))\" -n \"\$AGENT_NAME\" --settings \"\$AGENT_HOOKS\" --append-system-prompt \"\$AGENT_HANDOFF\""
+  AGENT_SYSTEM=""
+  [[ $AGENT_NAME == "$SELF_TITLE" ]] || AGENT_SYSTEM="$(handoff "$AGENT_NAME")"
+  export AGENT_SYSTEM
+  agent || true
+  local rc
   rc="$(mktemp)"
   {
     echo '[ -f ~/.bashrc ] && . ~/.bashrc'
-    printf 'history -s %q\n' "$again"
+    printf 'history -s %q\n' "agent"
     printf 'rm -f %q\n' "$rc"
   } >"$rc"
   exec bash --rcfile "$rc" -i
 }
 
 cmd_spawn() {
-  local name prompt="$2" dir="${3:-$DIR}" t id="${4:-}" resume=""
+  local name prompt="$2" dir="${3:-$DIR}" t id="${4:-}"
   name="$(cmd_name "$1")"
   if exists "$name"; then echo "open $(target "$name")"; return; fi
   [[ -n $id ]] || id="$(past_session "$name" "$dir")"
-  [[ -z $id ]] || resume="--resume $id"
   # tmux runs this without the user's shell env (keys such as TERMINAL_API_KEY);
-  # an interactive bash loads it from ~/.bashrc before claude starts.
+  # an interactive bash loads it from ~/.bashrc before the agent starts.
   local args=(-d -P -F '#{session_name}:#{window_index}' -n "$name" -c "$dir"
-    -e "AGENT_NAME=$(title_of "$name")" -e "AGENT_PROMPT=$prompt" -e "AGENT_HOOKS=$(hooks)"
-    -e "AGENT_RESUME=$resume")
+    -e "AGENT_BACKEND=$AGENT" -e "AGENT_SESSION=$id" -e "AGENT_NAME=$(title_of "$name")"
+    -e "AGENT_PROMPT=$prompt" -e "AGENT_HOOKS=$(hooks)")
   local run="exec bash -ic $(printf '%q' "exec bash $(printf '%q' "$SELF") _run")"
   if tmux has-session -t "=$SESSION" 2>/dev/null && [[ $name == "$SELF_WINDOW" ]]; then
     t="$(tmux new-window "${args[@]}" -b -t "=$SESSION:^" "$run")"
@@ -234,7 +229,9 @@ cmd_spawn() {
   if [[ $name == "$SELF_WINDOW" ]]; then mkdir -p "${STATE%/*}"; echo "$dir" >"$STATE"; fi
   local url; url="$(item_url "$name")"
   [[ -z $url ]] || tmux set -w -t "$t" @agent_url "$url"
-  set_state "$t" working
+  # Only claude reports states through hooks. An opencode window would sit
+  # "working" forever, so it starts "done" until a plugin exists.
+  if [[ $AGENT == claude ]]; then set_state "$t" working; else set_state "$t" done; fi
   if [[ -n $id ]]; then echo "resumed $t $id"; else echo "new $t"; fi
 }
 
@@ -356,7 +353,8 @@ cmd__restart() {
 }
 
 cmd_ask() {
-  local text out; text="$(tmux show-buffer -b middleman)"
+  local text out; text="$(tmux show-buffer -b middleman 2>/dev/null)" ||
+    die "no buffer 'middleman'; ask is run from the menu (prefix a, then m)"
   # Without a profile env, mm starts where it last ran (never in a folder Claude
   # has to ask to trust), else in the active pane's folder.
   if [[ -z ${MIDDLEMAN_DIR:-} ]]; then
