@@ -13,6 +13,8 @@
 # AGENT_PROMPT=TEXT     first message when attaching
 # AGENT_SYSTEM=TEXT     extra system prompt (claude) or prompt prefix (opencode)
 # AGENT_HOOKS=JSON      claude settings holding hooks; ignored by opencode
+# AGENT_SEED=TEXT       opencode attach: create the session with the remembered
+#                       model and this first prompt, then attach the TUI
 
 # -----------------------------------------------------------------------------
 # Configuration
@@ -24,6 +26,7 @@ AGENT_NAME="${AGENT_NAME:-}"
 AGENT_PROMPT="${AGENT_PROMPT:-}"
 AGENT_SYSTEM="${AGENT_SYSTEM:-}"
 AGENT_HOOKS="${AGENT_HOOKS:-}"
+AGENT_SEED="${AGENT_SEED:-}"
 
 # -----------------------------------------------------------------------------
 # Session lookup
@@ -64,6 +67,30 @@ session_id() {
 # Attach or run
 # -----------------------------------------------------------------------------
 
+# The TUI ignores the config model and fixes the model when a session is
+# created. So a clean attach seeds the session headlessly with the remembered
+# model (the last mm session's model), then attaches to it.
+seed_opencode() {
+  local state="$HOME/.local/state/tmux-middleman"
+  local db="$HOME/.local/share/opencode/opencode.db"
+  local last="$state/last-session"
+  local model="" id=""
+
+  if [ -s "$last" ] && command -v sqlite3 >/dev/null 2>&1; then
+    id="$(cat "$last")"
+    model="$(sqlite3 "$db" "select json_extract(model,'\$.providerID')||'/'||json_extract(model,'\$.id') from session_v2 where id='$id';" 2>/dev/null)"
+  fi
+  [ -n "$model" ] || model="$(cat "$state/model" 2>/dev/null)"
+  [ -n "$model" ] || return 0
+
+  id="ses_$(date +%s%N$RANDOM | sha1sum | cut -c1-26)"
+  opencode --standalone run --auto -m "$model" -s "$id" "$AGENT_SEED" >/dev/null 2>&1 || true
+  mkdir -p "$state" 2>/dev/null || true
+  printf '%s\n' "$id" >"$last" 2>/dev/null || true
+  printf '%s\n' "$model" >"$state/model" 2>/dev/null || true
+  AGENT_SESSION="$id"
+}
+
 prompt() {
   local attach=1
   local args=()
@@ -91,6 +118,7 @@ prompt() {
       if [ -n "$text" ]; then text="$AGENT_SYSTEM"$'\n\n'"$text"; else text="$AGENT_SYSTEM"; fi
     fi
     if [ $attach -eq 1 ]; then
+      [ -n "$AGENT_SEED" ] && seed_opencode
       args=(--standalone)
       [ -n "$AGENT_SESSION" ] && args+=(-s "$AGENT_SESSION")
       [ -n "$text" ] && args+=(--prompt "$text")
