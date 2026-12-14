@@ -335,7 +335,7 @@ _launch=none
 _launch=Search\tAlt+F2\tMeta+Space
 
 [services][org.kde.kscreen.desktop]
-ShowOSD=Display\tCtrl+Alt+P
+ShowOSD=Display
 
 [services][org.kde.plasma-systemmonitor.desktop]
 _launch=Ctrl+Alt\tCtrl+Alt+Del
