@@ -61,6 +61,17 @@ require("conform").setup({
 		qmlformat = {
 			command = "/usr/lib/qt6/bin/qmlformat",
 		},
+		hledger_sort = {
+			command = "/usr/bin/hledger",
+			-- Read the buffer from stdin ("-f -") instead of the file on disk, so
+			-- formatting works on unsaved/modified buffers too.
+			args = { "-f", "-", "print" },
+			stdin = true,
+			-- Resolve `include` paths relative to the journal's directory.
+			cwd = function(_, ctx)
+				return ctx.dirname
+			end,
+		},
 	},
 	formatters_by_ft = {
 		c = { "clang-format" },
@@ -84,6 +95,7 @@ require("conform").setup({
 		twig = { "djlint" },
 		qml = { "qmlformat" },
 		sql = { "sleek" },
+		ledger = { "hledger_sort" },
 	},
 	format_on_save = function(bufnr)
 		if vim.g.disable_autoformat or vim.b[bufnr].disable_autoformat then
@@ -113,9 +125,16 @@ end, {
 })
 
 vim.keymap.set({ "n", "v" }, "<leader>F", function()
+	if vim.bo.filetype == "ledger" then
+		require("conform").format({
+			async = false,
+			lsp_format = "last",
+		})
+    return
+	end
 	require("conform").format({
 		async = false,
-		lsp_fallback = true,
+		lsp_format = "fallback",
 	})
 end, { desc = "Format buffer" })
 
