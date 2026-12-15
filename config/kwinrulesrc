@@ -10,8 +10,15 @@ screen=1
 screenrule=3
 wmclassmatch=1
 
+[76a98c35-8089-4b22-b779-baa8164f28d4]
+Description=Alacritty
+size=1440,900
+sizerule=3
+wmclass=Alacritty
+wmclassmatch=1
+
 [General]
-Order=4610b91d-8494-49ad-91da-46ba8d07371f,fb983eff-57e2-4111-8e64-8fc49a0db582
+Order=4610b91d-8494-49ad-91da-46ba8d07371f,fb983eff-57e2-4111-8e64-8fc49a0db582,76a98c35-8089-4b22-b779-baa8164f28d4
 
 [fb983eff-57e2-4111-8e64-8fc49a0db582]
 Description=Discord position
@@ -24,13 +31,3 @@ maximizevertrule=3
 screen=1
 screenrule=3
 wmclassmatch=1
-
-[76a98c35-8089-4b22-b779-baa8164f28d4]
-Description=Alacritty
-size=1440,900
-sizerule=3
-wmclass=Alacritty
-wmclassmatch=1
-
-[General]
-Order=76a98c35-8089-4b22-b779-baa8164f28d4
