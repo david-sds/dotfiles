@@ -123,7 +123,8 @@ SESSIONS="${XDG_STATE_HOME:-$HOME/.local/state}/tmux-middleman/sessions"
 # -----------------------------------------------------------------------------
 
 die() {
-  echo "tmux-middleman: $*" >&2; exit 1
+  echo "tmux-middleman: $*" >&2
+  exit 1
 }
 
 usage() { sed -n '3,22p' "$SELF"; }
@@ -250,7 +251,8 @@ item_url() {
   local rule
   for rule in ${MIDDLEMAN_URLS:-}; do
     [[ $1 =~ ^${rule%%:*}([0-9]+)$ ]] && {
-      echo "${rule#*:}${BASH_REMATCH[1]}"; return
+      echo "${rule#*:}${BASH_REMATCH[1]}"
+      return
     }
   done
   return 0
@@ -264,15 +266,18 @@ title_of() { if [[ $1 == "$SELF_WINDOW" ]]; then echo "$SELF_TITLE"; else echo "
 map_file() { printf '%s/%s' "$SESSIONS" "$1"; }
 map_line() { [ -s "$(map_file "$1")" ] && cat -- "$(map_file "$1")"; }
 mapped_id() {
-  local l; l="$(map_line "$1")" || return 0
+  local l
+  l="$(map_line "$1")" || return 0
   [ -n "$l" ] && printf '%s' "${l%%$'\t'*}"
 }
 mapped_dir() {
-  local l; l="$(map_line "$1")" || return 0
+  local l
+  l="$(map_line "$1")" || return 0
   [ -n "$l" ] && printf '%s' "${l#*$'\t'}" | cut -f1
 }
 mapped_backend() {
-  local l; l="$(map_line "$1")" || return 0
+  local l
+  l="$(map_line "$1")" || return 0
   [ -n "$l" ] && printf '%s' "$l" | cut -f3
 }
 mapped_ok() { # name id
@@ -308,7 +313,8 @@ cmd_find() {
   local name id
   name="$(cmd_name "$1")"
   if exists "$name"; then
-    echo "open $(target "$name")"; return
+    echo "open $(target "$name")"
+    return
   fi
   id="$(past_session "$name" "${2:-}")"
   [[ -z $id ]] || echo "resume $id"
@@ -429,7 +435,8 @@ cmd_spawn() {
   local name prompt="$2" dir="${3:-$DIR}" t id="${4:-}"
   name="$(cmd_name "$1")"
   if exists "$name"; then
-    echo "open $(target "$name")"; return
+    echo "open $(target "$name")"
+    return
   fi
   local mid mdir
   if [[ -z $id ]]; then
@@ -446,8 +453,13 @@ cmd_spawn() {
   # tmux runs this without the user's shell env (keys such as TERMINAL_API_KEY);
   # an interactive bash loads it from ~/.bashrc before the agent starts.
   local seed=""
-  [[ $name == "$SELF_WINDOW" ]] &&
-    seed="Use the skill tool to load the middleman skill, then reply with exactly READY."
+  if [[ $name == "$SELF_WINDOW" ]]; then
+    case "$AGENT" in
+    claude) seed="/middleman" ;;
+    opencode) seed="@middleman" ;;
+    *) seed="Load the middleman skill." ;;
+    esac
+  fi
   local args=(-d -P -F '#{session_name}:#{window_index}' -n "$name" -c "$dir"
     -e "AGENT_BACKEND=$AGENT" -e "AGENT_SESSION=$id" -e "AGENT_NAME=$(title_of "$name")"
     -e "AGENT_PROMPT=$prompt" -e "AGENT_HOOKS=$(hooks)" -e "MIDDLEMAN_HOOKS=1"
@@ -479,14 +491,26 @@ cmd_spawn() {
 }
 
 # The user may be typing there: a client shows the window, or the agent's input
-# line (the last "❯" line) already has text. With "typed", only the text counts:
-# ask comes from the user, who may be looking at mm.
+# line already has text. With "typed", only the text counts: ask comes from the
+# user, who may be looking at mm. busy TARGET [typed] [BACKEND]
 busy() {
   local win line
   win="$(tmux display -p -t "$1" '#{window_id}')"
   [[ ${2:-} == typed ]] || ! tmux list-clients -F '#{window_id}' | grep -qxF "$win" || return 0
-  # Claude pads the prompt marker with a no-break space.
-  line="$(tmux capture-pane -p -t "$1" | grep '^❯' | tail -1 | sed 's/^❯//; s/\xc2\xa0//g; s/[[:space:]]//g')"
+  case "${3:-$AGENT}" in
+  claude)
+    # The input line is the last "❯" line, the marker padded with a no-break
+    # space. An empty prompt shows a dim placeholder ("Try ..."): drop dim runs,
+    # then all styling, before reading it.
+    line="$(tmux capture-pane -e -p -t "$1" |
+      sed 's/\x1b\[2m[^\x1b]*//g; s/\x1b\[[0-9;]*m//g' |
+      grep '^❯' | tail -1 | sed 's/^❯//; s/\xc2\xa0//g; s/[[:space:]]//g')"
+    ;;
+  *)
+    # opencode (unchanged): no "❯" input line, so only the client check applies.
+    line="$(tmux capture-pane -p -t "$1" | grep '^❯' | tail -1 | sed 's/^❯//; s/\xc2\xa0//g; s/[[:space:]]//g')"
+    ;;
+  esac
   [[ -n $line ]]
 }
 
@@ -497,7 +521,7 @@ cmd_send() {
   t="$(target "$1")"
   [[ -z "$(tmux show -wv -t "$t" @agent_box 2>/dev/null)" ]] ||
     die "$1 is in an approval or choice box; answer it with key, then send"
-  busy "$t" "${3:-}" && die "$1: the user is in this window or has text in its prompt; not sending"
+  busy "$t" "${3:-}" "$(mapped_backend "$1")" && die "$1: the user is in this window or has text in its prompt; not sending"
   tmux send-keys -t "$t" -l "$2"
   sleep 0.3 # an Enter right after a long paste gets swallowed
   tmux send-keys -t "$t" Enter
@@ -725,7 +749,8 @@ cmd_hook() {
 if [[ ${MIDDLEMAN_WORKER:-} == 1 ]]; then
   case "${1:-}" in
   hook | _run)
-    cmd="$1"; shift
+    cmd="$1"
+    shift
     "cmd_$cmd" "$@"
     ;;
   *)
@@ -735,11 +760,13 @@ if [[ ${MIDDLEMAN_WORKER:-} == 1 ]]; then
 else
   case "${1:-}" in
   spawn | find | name | send | key | peek | list | kill | restart | _restart | _run | session | serve | unserve | ask | menu | hook | adopt | backend | search | open)
-    cmd="$1"; shift
+    cmd="$1"
+    shift
     "cmd_$cmd" "$@"
     ;;
   *)
-    usage; exit 1
+    usage
+    exit 1
     ;;
   esac
 fi
