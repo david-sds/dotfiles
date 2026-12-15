@@ -13,8 +13,9 @@
 # AGENT_PROMPT=TEXT     first message when attaching
 # AGENT_SYSTEM=TEXT     extra system prompt (claude) or prompt prefix (opencode)
 # AGENT_HOOKS=JSON      claude settings holding hooks; ignored by opencode
-# AGENT_SEED=TEXT       opencode attach: create the session with the remembered
-#                       model and this first prompt, then attach the TUI
+# AGENT_SEED=TEXT       first prompt of a new attached session. opencode: create
+#                       it with the remembered model, then attach the TUI;
+#                       claude: used when AGENT_PROMPT is empty
 
 AGENT_BACKEND="${AGENT_BACKEND:-opencode}"
 AGENT_SESSION="${AGENT_SESSION:-}"
@@ -85,6 +86,9 @@ prompt() {
     [ -n "$AGENT_HOOKS" ] && args+=(--settings "$AGENT_HOOKS")
     [ -n "$AGENT_SYSTEM" ] && args+=(--append-system-prompt "$AGENT_SYSTEM")
     [ $attach -eq 0 ] && args+=(-p)
+    # A new attached session with no prompt starts with the seed (mm: load the
+    # middleman skill); the model comes from claude's own settings.
+    [ $attach -eq 1 ] && [ -z "$AGENT_SESSION" ] && [ -z "$p" ] && p="$AGENT_SEED"
     if [ -n "$p" ]; then set -- "$p"; else set --; fi
     exec claude "${args[@]}" "$@"
     ;;
