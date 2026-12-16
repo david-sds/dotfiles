@@ -64,11 +64,33 @@ vim.keymap.set("n", "<leader>yr", function()
 	U.vim.copy_buffer_line(U.vim.position_scope.ROOT)
 end, { desc = "Copy cursor position" })
 
--- Multi cursors
-local mc_ns = vim.api.nvim_create_namespace('nvim.multicursor')
-vim.keymap.set('n', '<Esc>', function()
-  vim.api.nvim_buf_clear_namespace(0, mc_ns, 0, -1)
-end, { desc = 'Clear multicursors' })
+-- Multicursors
+local ns = vim.api.nvim_create_namespace("nvim.multicursor")
+local function add_cursor(at, next_pattern)
+	local pos = vim.fn.getpos(at)
+	vim.api.nvim_buf_set_extmark(0, ns, pos[2] - 1, pos[3] - 1, {})
+	vim.bo.follow = true -- motions move every cursor
+	vim.fn.search(next_pattern) -- unlike `n`, not replayed at every cursor
+end
+vim.keymap.set("x", "<M-q>", function()
+  local text = table.concat(vim.fn.getregion(vim.fn.getpos("v"), vim.fn.getpos(".")), "\n")
+	vim.fn.setreg("/", [[\C\V]] .. vim.fn.escape(text, [[\]]):gsub("\n", [[\n]]))
+	vim.cmd("normal! \27")
+	add_cursor("'<", vim.fn.getreg("/"))
+	vim.api.nvim_feedkeys("gn", "n", false)
+end, { desc = "Add cursor and select next occurrence" })
+vim.keymap.set("n", "<M-q>", function()
+	local line, col = vim.api.nvim_get_current_line(), vim.fn.col(".")
+	local before = vim.fn.matchstr(line:sub(1, col - 1), [[\k*$]])
+	local after = vim.fn.matchstr(line:sub(col), [[^\k\+\|^\S]]) -- rest of the word, or a symbol
+	if after ~= "" then
+		local is_word = vim.fn.match(after, [[\k]]) == 0
+		add_cursor(".", [[\C\V]] .. (is_word and [[\<]] .. before .. [[\zs]] .. after .. [[\>]] or vim.fn.escape(after, [[\]])))
+	end
+end, { desc = "Add cursor and go to next occurrence" })
+vim.keymap.set("n", "<Esc>", function()
+	vim.api.nvim_buf_clear_namespace(0, ns, 0, -1)
+end, { desc = "Clear multicursors" })
 
 -- Custom utilities
 vim.keymap.set("n", "<leader>l", "<CMD>nohlsearch<CR>", { desc = "Clear search highlights" })
