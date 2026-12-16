@@ -6,6 +6,7 @@
 vim.pack.add({ "https://github.com/sainnhe/gruvbox-material" })
 vim.g.gruvbox_material_background = "hard" -- hard, medium, soft
 vim.g.gruvbox_material_foreground = "original" -- material, mix, original
+vim.g.gruvbox_material_current_word = "bold" -- a background would hide the multicursors
 vim.cmd("colorscheme gruvbox-material")
 
 -- Green visual highlight on all floating windows

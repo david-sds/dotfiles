@@ -24,7 +24,9 @@
 #                            conf, ~/.bashrc and the live tmux environment
 #   adopt WINDOW NAME        list a window the user opened in the session by hand:
 #                            rename it, mark its first pane as the agent's, set the
-#                            item URL and the done state (the hooks take over from there)
+#                            source and the done state (the hooks take over from there)
+#   source NAME [REF]        set where the window's item comes from (URL or file),
+#                            or print it
 #   restart NAME PROMPT [SESSION_ID]
 #                            close and spawn again (picks up new hooks), resuming SESSION_ID
 #                            or the session titled NAME; whoever was viewing the
@@ -37,7 +39,7 @@
 #                            close the window's server panes (all, or of one role)
 #   ask                      send tmux buffer "middleman" to the window "mm"
 #   menu CLIENT              menu on CLIENT (prefix a): m asks the middleman, o opens
-#                            the current window's item page, 1-9 jump
+#                            the current window's source, 1-9 jump
 #                            to the agent windows from any session
 #   hook STATE               called by the agent's hooks: working, done, waiting, asking
 #
@@ -53,9 +55,10 @@
 #   MIDDLEMAN_DIR          folder of new agents and of "mm" (default: the
 #                          caller's folder; for ask, the folder of the last mm,
 #                          kept in ~/.local/state/tmux-middleman/mm-dir)
-#   MIDDLEMAN_URLS         "c:https://x/cards/ t:https://x/tickets/": spawn keeps
-#                          the item page of c838 / t5304 in @agent_url, and the
-#                          menu's "o" opens it in the browser
+#   MIDDLEMAN_SOURCES      "c:https://x/cards/ t:https://x/tickets/": spawn keeps
+#                          the page of c838 / t5304 in @agent_source, and the
+#                          menu's "o" opens it with the default program; items
+#                          without an id get theirs from `source`
 #   MIDDLEMAN_PREFIXES     "c:card|cards t:ticket|chamado" turns "card 838" and
 #                          "Chamado 5304" into c838 and t5304
 #   MIDDLEMAN_AGENT        backend for new sessions and lookups (default: opencode)
@@ -231,7 +234,7 @@ exists() {
 }
 
 # -----------------------------------------------------------------------------
-# Names, URLs and sessions
+# Names, sources and sessions
 # -----------------------------------------------------------------------------
 
 # With "c:card|cards": "card 838 review", "C838", "c-838" -> c838. The prefix itself
@@ -247,15 +250,29 @@ cmd_name() {
   iconv -f utf-8 -t ascii//TRANSLIT <<<"$s" | sed -E 's/[^a-z0-9]+/-/g; s/^-+|-+$//g'
 }
 
-item_url() {
+item_source() {
   local rule
-  for rule in ${MIDDLEMAN_URLS:-}; do
+  for rule in ${MIDDLEMAN_SOURCES:-}; do
     [[ $1 =~ ^${rule%%:*}([0-9]+)$ ]] && {
       echo "${rule#*:}${BASH_REMATCH[1]}"
       return
     }
   done
   return 0
+}
+
+cmd_source() {
+  local t ref="${2:-}"
+  t="$(target "$1")"
+  if [[ -z $ref ]]; then
+    tmux show -wqv -t "$t" @agent_source
+    return
+  fi
+  if [[ ! $ref =~ ^[a-z][a-z0-9+.-]*: ]]; then
+    [[ -e $ref ]] || die "source: no file $ref"
+    ref="$(realpath -- "$ref")"
+  fi
+  tmux set -w -t "$t" @agent_source "$ref"
 }
 
 title_of() { if [[ $1 == "$SELF_WINDOW" ]]; then echo "$SELF_TITLE"; else echo "$1"; fi; }
@@ -480,9 +497,9 @@ cmd_spawn() {
     mkdir -p "${STATE%/*}"
     echo "$dir" >"$STATE"
   fi
-  local url
-  url="$(item_url "$name")"
-  [[ -z $url ]] || tmux set -w -t "$t" @agent_url "$url"
+  local src
+  src="$(item_source "$name")"
+  [[ -z $src ]] || tmux set -w -t "$t" @agent_source "$src"
   # Both backends report states: claude through hooks, opencode through the
   # middleman plugin (MIDDLEMAN_HOOKS=1 above).
   set_state "$t" working
@@ -605,13 +622,13 @@ even_servers() {
 # -----------------------------------------------------------------------------
 
 cmd_adopt() {
-  local win="=$SESSION:$1" name="$2" pane url
+  local win="=$SESSION:$1" name="$2" pane src
   pane="$(tmux display -p -t "$win.0" '#{pane_id}')" || die "no window $1 in $SESSION"
   tmux rename-window -t "$win" "$name"
   tmux set -w -t "$win" automatic-rename off
   tmux set -p -t "$pane" @agent_primary 1
-  url="$(item_url "$name")"
-  [[ -z $url ]] || tmux set -w -t "$win" @agent_url "$url"
+  src="$(item_source "$name")"
+  [[ -z $src ]] || tmux set -w -t "$win" @agent_source "$src"
   set_state "$pane" done
 }
 cmd_kill() {
@@ -627,16 +644,18 @@ cmd_kill() {
 cmd_restart() {
   local name="$1" wait=0 env
   [[ $(tmux display -p -t "${TMUX_PANE:-none}" '#{window_name}' 2>/dev/null) == "$name" ]] && wait=20
-  env="MIDDLEMAN_DIR=$(printf '%q' "$DIR") MIDDLEMAN_PREFIXES=$(printf '%q' "${MIDDLEMAN_PREFIXES:-}") MIDDLEMAN_URLS=$(printf '%q' "${MIDDLEMAN_URLS:-}")"
+  env="MIDDLEMAN_DIR=$(printf '%q' "$DIR") MIDDLEMAN_PREFIXES=$(printf '%q' "${MIDDLEMAN_PREFIXES:-}") MIDDLEMAN_SOURCES=$(printf '%q' "${MIDDLEMAN_SOURCES:-}")"
   tmux run-shell -b "sleep $wait; $env bash $(printf '%q ' "$SELF" _restart "$@") >/dev/null 2>&1"
   echo "restarting $name in ${wait}s"
 }
 cmd__restart() {
-  local name="$1" win clients t
+  local name="$1" win clients t src
   win="$(tmux display -p -t "$(target "$name")" '#{window_id}')"
   clients="$(tmux list-clients -F '#{client_name} #{window_id}' | awk -v w="$win" '$2 == w {print $1}')"
+  src="$(tmux show -wqv -t "$win" @agent_source)"
   tmux kill-window -t "$win"
   t="$(cmd_spawn "$1" "$2" "$DIR" "${3:-}" | awk '{print $2}')"
+  [[ -z $src ]] || tmux set -w -t "$t" @agent_source "$src"
   while read -r c; do [[ -n $c ]] && tmux switch-client -c "$c" -t "$t"; done <<<"$clients"
 }
 
@@ -695,15 +714,15 @@ cmd_ask() {
 # -----------------------------------------------------------------------------
 
 cmd_menu() {
-  local args=() i=0 id label key cur name url plain
+  local args=() i=0 id label key cur name src plain
   cur="$(tmux display -p -c "$1" '#{window_id}')"
   name="$(tmux display -p -c "$1" '#{window_name}')"
-  url="$(tmux display -p -c "$1" '#{@agent_url}')"
+  src="$(tmux display -p -c "$1" '#{@agent_source}')"
   args+=("-Middleman" "" "")
   args+=("Ask" m "command-prompt -p 'Ask middleman:' { set-buffer -b middleman '%%%' ; run-shell -b 'bash $SELF ask' }")
-  if [[ -n $url ]]; then
+  if [[ -n $src ]]; then
     args+=("" "-This window: $name" "" "")
-    args+=("Open item in browser" o "run-shell -b 'xdg-open $(printf '%q' "$url") >/dev/null 2>&1'")
+    args+=("Open source" o "run-shell -b 'xdg-open $(printf '%q' "$src") >/dev/null 2>&1'")
   fi
   args+=("" "-Go to" "" "")
   while IFS=$'\t' read -r _ id label; do
@@ -759,7 +778,7 @@ if [[ ${MIDDLEMAN_WORKER:-} == 1 ]]; then
   esac
 else
   case "${1:-}" in
-  spawn | find | name | send | key | peek | list | kill | restart | _restart | _run | session | serve | unserve | ask | menu | hook | adopt | backend | search | open)
+  spawn | find | name | send | key | peek | list | kill | restart | _restart | _run | session | serve | unserve | ask | menu | hook | adopt | source | backend | search | open)
     cmd="$1"
     shift
     "cmd_$cmd" "$@"
