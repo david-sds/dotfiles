@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+
+# Attach to an agent session, or run one prompt on the configured CLI.
+#
+#   agent                 attach interactively, with $AGENT_PROMPT as first message
+#   agent "text"          one-shot run: prints the answer, exits
+#   agent session-id NAME [DIR]
+#                         id of the session titled NAME ("" if there is none)
+#
+# AGENT_BACKEND=opencode|claude  backend (default opencode)
+# AGENT_SESSION=ID      attach/resume that session
+# AGENT_NAME=TEXT       session title: claude -n, opencode --title on new runs
+# AGENT_PROMPT=TEXT     first message when attaching
+# AGENT_SYSTEM=TEXT     extra system prompt (claude) or prompt prefix (opencode)
+# AGENT_HOOKS=JSON      claude settings holding hooks; ignored by opencode
+# AGENT_SEED=TEXT       first prompt of a new attached session. opencode: create
+#                       it with the remembered model, then attach the TUI;
+#                       claude: used when AGENT_PROMPT is empty
+
+AGENT_BACKEND="${AGENT_BACKEND:-opencode}"
+AGENT_SESSION="${AGENT_SESSION:-}"
+AGENT_NAME="${AGENT_NAME:-}"
+AGENT_PROMPT="${AGENT_PROMPT:-}"
+AGENT_SYSTEM="${AGENT_SYSTEM:-}"
+AGENT_HOOKS="${AGENT_HOOKS:-}"
+AGENT_SEED="${AGENT_SEED:-}"
+
+# A title is only stable on claude, which stores it in the transcript. opencode
+# titles sessions from the first prompt, so its id is derived from name + folder
+# instead: "opencode -s ID" creates the session when the id is new.
+session_id() {
+  local name="${1:?session-id needs a name}" dir="${2:-$PWD}" f title proj
+  case "$AGENT_BACKEND" in
+  opencode)
+    printf 'ses_%s\n' "$(printf '%s/%s' "$dir" "$name" | sha1sum | cut -c1-26)"
+    ;;
+  claude)
+    proj="$HOME/.claude/projects/$(sed 's/[^a-zA-Z0-9]/-/g' <<<"$dir")"
+    [ -d "$proj" ] || return 0
+    while read -r f; do
+      title="$(grep -o '"customTitle":"[^"]*"' "$f" | tail -1 | cut -d'"' -f4)"
+      [ "${title,,}" = "${name,,}" ] && { basename "$f" .jsonl; return; }
+    done < <(ls -t "$proj"/*.jsonl 2>/dev/null)
+    return 0
+    ;;
+  *) echo "unknown agent: $AGENT_BACKEND" >&2; exit 2 ;;
+  esac
+}
+
+# -----------------------------------------------------------------------------
+# Attach or run
+# -----------------------------------------------------------------------------
+
+# The TUI ignores the config model and fixes the model when a session is
+# created. So a clean attach seeds the session headlessly with the remembered
+# model (the last mm session's model), then attaches to it.
+seed_opencode() {
+  local state="$HOME/.local/state/tmux-middleman"
+  local db="$HOME/.local/share/opencode/opencode.db"
+  local last="$state/last-session"
+  local model="" id=""
+
+  if [ -s "$last" ] && command -v sqlite3 >/dev/null 2>&1; then
+    id="$(cat "$last")"
+    model="$(sqlite3 "$db" "select json_extract(model,'\$.providerID')||'/'||json_extract(model,'\$.id') from session_v2 where id='$id';" 2>/dev/null)"
+  fi
+  [ -n "$model" ] || model="$(cat "$state/model" 2>/dev/null)"
+  [ -n "$model" ] || return 0
+
+  id="ses_$(date +%s%N$RANDOM | sha1sum | cut -c1-26)"
+  opencode --standalone run --auto -m "$model" -s "$id" "$AGENT_SEED" >/dev/null 2>&1 || true
+  mkdir -p "$state" 2>/dev/null || true
+  printf '%s\n' "$id" >"$last" 2>/dev/null || true
+  printf '%s\n' "$model" >"$state/model" 2>/dev/null || true
+  AGENT_SESSION="$id"
+}
+
+prompt() {
+  local p attach=1
+  if [ $# -gt 0 ]; then attach=0; p="$*"; else p="$AGENT_PROMPT"; fi
+  case "$AGENT_BACKEND" in
+  claude)
+    args=()
+    [ -n "$AGENT_SESSION" ] && args+=(--resume "$AGENT_SESSION")
+    [ -n "$AGENT_NAME" ] && args+=(-n "$AGENT_NAME")
+    [ -n "$AGENT_HOOKS" ] && args+=(--settings "$AGENT_HOOKS")
+    [ -n "$AGENT_SYSTEM" ] && args+=(--append-system-prompt "$AGENT_SYSTEM")
+    [ $attach -eq 0 ] && args+=(-p)
+    # A new attached session with no prompt starts with the seed (mm: load the
+    # middleman skill); the model comes from claude's own settings.
+    [ $attach -eq 1 ] && [ -z "$AGENT_SESSION" ] && [ -z "$p" ] && p="$AGENT_SEED"
+    if [ -n "$p" ]; then set -- "$p"; else set --; fi
+    exec claude "${args[@]}" "$@"
+    ;;
+  opencode)
+    if [ -n "$AGENT_SYSTEM" ]; then
+      if [ -n "$p" ]; then p="$AGENT_SYSTEM"$'\n\n'"$p"; else p="$AGENT_SYSTEM"; fi
+    fi
+    if [ $attach -eq 1 ]; then
+      [ -n "$AGENT_SEED" ] && seed_opencode
+      args=(--standalone)
+      [ -n "$AGENT_SESSION" ] && args+=(-s "$AGENT_SESSION")
+      [ -n "$p" ] && args+=(--prompt "$p")
+      exec opencode "${args[@]}"
+    fi
+    args=(run)
+    [ -n "$AGENT_SESSION" ] && args+=(-s "$AGENT_SESSION")
+    [ -z "$AGENT_SESSION" ] && [ -n "$AGENT_NAME" ] && args+=(--title "$AGENT_NAME")
+    [ -n "$p" ] && args+=("$p")
+    exec opencode "${args[@]}"
+    ;;
+  *) echo "unknown agent: $AGENT_BACKEND" >&2; exit 2 ;;
+  esac
+}
+
+case "${1:-}" in
+session-id) shift; session_id "$@" ;;
+*) prompt "$@" ;;
+esac

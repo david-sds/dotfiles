@@ -3,11 +3,16 @@
 # Coding agent sessions, one window each, in the tmux session "middleman".
 #
 #   spawn NAME PROMPT [DIR] [SESSION_ID]
-#                            reuse the open window, else resume SESSION_ID or the
-#                            past session with that title, else start a new agent;
-#                            the resumed session takes NAME as its title
+#                            reuse the open window, else resume SESSION_ID, the
+#                            remembered session for NAME, or the past session with
+#                            that title, else start a new agent; the resumed
+#                            session takes NAME as its title and is remembered
 #   find NAME [DIR]          "open TARGET", "resume SESSION_ID" or nothing
 #   session NAME [DIR]       id of the past session titled NAME
+#   search TERM [DIR]        list opencode sessions matching TERM in title or
+#                            messages, across every directory (or just DIR)
+#   open ID|NAME [NAME]      open a session by id or by a remembered window name,
+#                            in the session's own directory
 #   name TEXT                canonical name: <prefix><id> by MIDDLEMAN_PREFIXES,
 #                            else the text as a slug
 #   send NAME TEXT           type TEXT into the window and press Enter
@@ -15,6 +20,8 @@
 #   peek NAME [LINES]        last lines of the window
 #   list                     windows and their state
 #   kill NAME                close the window
+#   backend opencode|claude  make that agent the machine default: tmux local
+#                            conf, ~/.bashrc and the live tmux environment
 #   adopt WINDOW NAME        list a window the user opened in the session by hand:
 #                            rename it, mark its first pane as the agent's, set the
 #                            item URL and the done state (the hooks take over from there)
@@ -37,7 +44,7 @@
 # The agent runs in the window's left pane (@agent_primary); send, key and peek
 # always go there, whatever pane is active. Servers it starts live right of it.
 # When the agent exits, the pane keeps a shell whose history (Up, Enter) resumes
-# the same session, so closing claude does not close the window.
+# the same session, so closing the agent does not close the window.
 #
 # Each window keeps its status bar label in the window option @agent_state, so
 # a closed window leaves the bar with it.
@@ -51,12 +58,22 @@
 #                          menu's "o" opens it in the browser
 #   MIDDLEMAN_PREFIXES     "c:card|cards t:ticket|chamado" turns "card 838" and
 #                          "Chamado 5304" into c838 and t5304
+#   MIDDLEMAN_AGENT        backend for new sessions and lookups (default: opencode)
 #
-# Status bar states and the Claude Code hook that sets each one. spawn passes the
-# hooks with `claude --settings "$(hooks)"`; the same set in ~/.claude/settings.json
-# also covers agents opened by hand (both firing is harmless). `hook` does nothing
-# outside the tmux session "middleman". Claude reads hooks only at start: an agent
-# started without them needs `restart`.
+# Status bar states and the Claude Code hook that sets each one. spawn hands the
+# hooks to the `agent` wrapper as AGENT_HOOKS, which passes them as `--settings`;
+# the same set in ~/.claude/settings.json also covers agents opened by hand (both
+# firing is harmless). `hook` does nothing outside the tmux session "middleman".
+# Claude reads hooks only at start: an agent started without them needs `restart`.
+# opencode gets the same states from config/opencode/plugin/middleman.ts, which
+# calls the same `hook` entry point; spawn marks its panes with MIDDLEMAN_HOOKS=1
+# and the wrapper runs opencode with --standalone, so each window keeps its own
+# server and pane. Auto-approved permissions are debounced there, so they do not
+# blink the "waiting" label.
+#
+# Windows spawned by this script are marked MIDDLEMAN_WORKER=1 and may only
+# report states (hook, _run); every other command is reserved for the mm, the
+# user's shells and hand-opened windows, which are unmarked.
 #
 #   NAME~  cyan    working  UserPromptSubmit; PostToolUse (any tool: closes a box)
 #   NAME.  gray    done     Stop
@@ -69,24 +86,115 @@
 #
 # The middleman's own window (mm) always comes first in list, menu and bar.
 #
-# Another machine needs: tmux, iconv, claude on PATH, this script linked at
-# ~/.config/tmux/scripts/, the status bar printing each window's @agent_state,
-# a "prefix a" binding that runs `menu '#{client_name}'`, a MouseDown1Status
-# binding that switches to the label's #{mouse_status_range}, and the env
-# the agents need (API keys...) exported in ~/.bashrc: windows start claude
-# through `bash -ic`, because tmux does not carry the user's env.
+# Another machine needs: tmux, iconv, the `agent` wrapper and its CLI (claude or
+# opencode) on PATH, this script linked at ~/.config/tmux/scripts/, the status bar
+# printing each window's @agent_state, a "prefix a" binding that runs
+# `menu '#{client_name}'`, a MouseDown1Status binding that switches to the label's
+# #{mouse_status_range}, and the env the agents need (API keys...) exported in
+# ~/.bashrc: windows start the agent through `bash -ic`, because tmux does not
+# carry the user's env.
+
+# -----------------------------------------------------------------------------
+# Configuration
+# -----------------------------------------------------------------------------
 
 set -euo pipefail
 
 SELF="$(readlink -f "$0")"
 SESSION=middleman
-# The middleman's own window is "mm"; its Claude session is titled in full.
+# The middleman's own window is "mm"; its agent session is titled in full.
 SELF_WINDOW=mm SELF_TITLE=middleman
 DIR="${MIDDLEMAN_DIR:-$PWD}"
+# Backend for new sessions and lookups: env, then the tmux machine default,
+# then opencode. Reading tmux lets an existing mm pick up `backend` at once.
+AGENT="${MIDDLEMAN_AGENT:-}"
+if [ -z "$AGENT" ]; then
+  AGENT="$(tmux show-environment -g MIDDLEMAN_AGENT 2>/dev/null | sed -n 's/^MIDDLEMAN_AGENT=//p')" || true
+fi
+AGENT="${AGENT:-opencode}"
 # Folder of the last mm, for ask without a profile env.
 STATE="${XDG_STATE_HOME:-$HOME/.local/state}/tmux-middleman/mm-dir"
+# Window name -> "id<TAB>dir<TAB>backend", so a name keeps its session across
+# tmux restarts and new spawns never invent a different one.
+SESSIONS="${XDG_STATE_HOME:-$HOME/.local/state}/tmux-middleman/sessions"
 
-die() { echo "tmux-middleman: $*" >&2; exit 1; }
+# -----------------------------------------------------------------------------
+# Utils
+# -----------------------------------------------------------------------------
+
+die() {
+  echo "tmux-middleman: $*" >&2
+  exit 1
+}
+
+usage() { sed -n '3,22p' "$SELF"; }
+
+# -----------------------------------------------------------------------------
+# Machine-default backend
+# -----------------------------------------------------------------------------
+
+# Replace a file atomically, keeping its mode (600 for a new file).
+atomic_write() {
+  local target="$1" dir tmp
+  dir="$(dirname -- "$target")"
+  mkdir -p -- "$dir" || return 1
+  tmp="$(mktemp "$dir/.$(basename -- "$target").XXXXXX")" || return 1
+  cat >"$tmp" || {
+    rm -f -- "$tmp"
+    return 1
+  }
+  chmod --reference="$target" "$tmp" 2>/dev/null || chmod 600 "$tmp"
+  mv -f -- "$tmp" "$target"
+}
+
+# tmux.local.conf: drop the two managed lines, append the chosen backend.
+write_local_conf() {
+  local agent="$1" conf="$HOME/.config/tmux/tmux.local.conf"
+  {
+    if [ -f "$conf" ]; then
+      grep -vE '^set-environment -g (MIDDLEMAN_AGENT|AGENT_BACKEND)( |$)' "$conf" || true
+    fi
+    printf 'set-environment -g MIDDLEMAN_AGENT %s\n' "$agent"
+    printf 'set-environment -g AGENT_BACKEND %s\n' "$agent"
+  } | atomic_write "$conf" || die "backend: cannot write $conf"
+}
+
+# ~/.bashrc: one delimited block, replaced in place, never duplicated.
+write_bashrc() {
+  local agent="$1" rc="$HOME/.bashrc"
+  local begin='# >>> middleman backend >>>'
+  local end='# <<< middleman backend <<<'
+  {
+    if [ -f "$rc" ]; then
+      awk -v begin="$begin" -v end="$end" '
+        $0 == begin { skip = 1; next }
+        $0 == end { skip = 0; next }
+        !skip
+      ' "$rc"
+    fi
+    printf '%s\n' "$begin"
+    printf 'export MIDDLEMAN_AGENT=%s\n' "$agent"
+    printf 'export AGENT_BACKEND=%s\n' "$agent"
+    printf '%s\n' "$end"
+  } | atomic_write "$rc" || die "backend: cannot write $rc"
+}
+
+cmd_backend() {
+  local agent="${1:-}"
+  [[ $agent == opencode || $agent == claude ]] ||
+    die "backend: expected opencode or claude"
+  write_local_conf "$agent"
+  write_bashrc "$agent"
+  # Apply to the running server; without one, the conf does it at next start.
+  tmux list-sessions >/dev/null 2>&1 &&
+    tmux set-environment -g MIDDLEMAN_AGENT "$agent" &&
+    tmux set-environment -g AGENT_BACKEND "$agent" || true
+  echo "middleman backend: $agent"
+}
+
+# -----------------------------------------------------------------------------
+# Status hooks
+# -----------------------------------------------------------------------------
 
 hooks() {
   cat <<EOF
@@ -100,6 +208,9 @@ hooks() {
 EOF
 }
 
+# -----------------------------------------------------------------------------
+# Windows and panes
+# -----------------------------------------------------------------------------
 
 # The agent's pane: the one marked at spawn, else the window's first pane.
 target() {
@@ -116,8 +227,12 @@ servers() {
 }
 
 exists() {
-  tmux list-windows -t "=$SESSION" -F '#{window_name}' 2>/dev/null | grep -qx "$1"
+  tmux list-windows -t "=$SESSION" -F '#{window_name}' 2>/dev/null | grep -qxF "$1"
 }
+
+# -----------------------------------------------------------------------------
+# Names, URLs and sessions
+# -----------------------------------------------------------------------------
 
 # With "c:card|cards": "card 838 review", "C838", "c-838" -> c838. The prefix itself
 # always matches, so the canonical name maps to itself.
@@ -135,23 +250,61 @@ cmd_name() {
 item_url() {
   local rule
   for rule in ${MIDDLEMAN_URLS:-}; do
-    [[ $1 =~ ^${rule%%:*}([0-9]+)$ ]] && { echo "${rule#*:}${BASH_REMATCH[1]}"; return; }
+    [[ $1 =~ ^${rule%%:*}([0-9]+)$ ]] && {
+      echo "${rule#*:}${BASH_REMATCH[1]}"
+      return
+    }
   done
   return 0
 }
 
 title_of() { if [[ $1 == "$SELF_WINDOW" ]]; then echo "$SELF_TITLE"; else echo "$1"; fi; }
 
-# Claude keeps transcripts per directory; a session's title is its last custom-title line.
+# The wrapper knows where each backend keeps its sessions; hand it the title.
+# Remember which session a window name owns, so spawing/opening the same name
+# later resumes that exact session regardless of cwd or tmux restarts.
+map_file() { printf '%s/%s' "$SESSIONS" "$1"; }
+map_line() { [ -s "$(map_file "$1")" ] && cat -- "$(map_file "$1")"; }
+mapped_id() {
+  local l
+  l="$(map_line "$1")" || return 0
+  [ -n "$l" ] && printf '%s' "${l%%$'\t'*}"
+}
+mapped_dir() {
+  local l
+  l="$(map_line "$1")" || return 0
+  [ -n "$l" ] && printf '%s' "${l#*$'\t'}" | cut -f1
+}
+mapped_backend() {
+  local l
+  l="$(map_line "$1")" || return 0
+  [ -n "$l" ] && printf '%s' "$l" | cut -f3
+}
+mapped_ok() { # name id
+  local db n
+  [ "$(mapped_backend "$1")" = "$AGENT" ] || return 1
+  [ "$AGENT" = opencode ] || return 0
+  db="$(oc_db)"
+  [ -f "$db" ] || return 0
+  n="$(sqlite3 -readonly "$db" "select count(*) from session_v2 where id='$2';" 2>/dev/null)" || return 0
+  [ "$n" != 0 ]
+}
+remember() { # name id dir
+  [ -n "$2" ] || return 0
+  mkdir -p "$SESSIONS" || return 0
+  printf '%s\t%s\t%s\n' "$2" "$3" "$AGENT" >"$(map_file "$1")" 2>/dev/null || true
+}
+
 past_session() {
-  local name="$1" dir="${2:-$DIR}" f title
-  local proj="$HOME/.claude/projects/$(sed 's/[^a-zA-Z0-9]/-/g' <<<"$dir")"
-  [[ -d $proj ]] || return 0
-  while read -r f; do
-    title="$(grep -o '"customTitle":"[^"]*"' "$f" | tail -1 | cut -d'"' -f4)"
-    [[ -n $title && "$(cmd_name "$title")" == "$(cmd_name "$(title_of "$name")")" ]] && { basename "$f" .jsonl; return; }
-  done < <(ls -t "$proj"/*.jsonl 2>/dev/null)
-  return 0
+  # The middleman always starts clean; only item windows keep a session id.
+  [[ $1 == "$SELF_WINDOW" ]] && return 0
+  local mid
+  mid="$(mapped_id "$1")"
+  if [[ -n $mid ]] && mapped_ok "$1" "$mid"; then
+    echo "$mid"
+    return
+  fi
+  AGENT_BACKEND="$AGENT" agent session-id "$(title_of "$1")" "${2:-$DIR}"
 }
 
 cmd_session() { past_session "$(cmd_name "$1")" "${2:-}"; }
@@ -159,19 +312,82 @@ cmd_session() { past_session "$(cmd_name "$1")" "${2:-}"; }
 cmd_find() {
   local name id
   name="$(cmd_name "$1")"
-  if exists "$name"; then echo "open $(target "$name")"; return; fi
+  if exists "$name"; then
+    echo "open $(target "$name")"
+    return
+  fi
   id="$(past_session "$name" "${2:-}")"
   [[ -z $id ]] || echo "resume $id"
 }
+
+# OpenCode sessions live in one DB for every directory. Search is a read-only
+# scan (fast enough at this size; the FTS sidecar is the upgrade path).
+oc_db() { echo "${OPENCODE_DB:-$HOME/.local/share/opencode/opencode.db}"; }
+
+cmd_search() {
+  local term="${1:?search needs a term}" dir="${2:-}"
+  local q d filter="" db
+  db="$(oc_db)"
+  [[ -f $db ]] || die "search: no opencode db at $db"
+  q="$(printf '%s' "$term" | sed "s/'/''/g")"
+  if [[ -n $dir ]]; then
+    d="$(realpath -m -- "$dir")"
+    d="$(printf '%s' "$d" | sed "s/'/''/g")"
+    filter="AND (s.directory = '$d' OR s.directory LIKE '$d/%')"
+  fi
+  sqlite3 -readonly -separator $'\t' "$db" <<SQL
+SELECT s.id,
+       s.directory,
+       replace(replace(s.title, char(9), ' '), char(10), ' '),
+       datetime(s.time_updated / 1000, 'unixepoch', 'localtime'),
+       coalesce(json_extract(s.model, '$.providerID') || '/' || json_extract(s.model, '$.id'), '')
+FROM session_v2 s
+WHERE s.time_archived IS NULL
+  AND s.parent_id IS NULL
+  AND (s.title LIKE '%$q%' OR EXISTS (
+    SELECT 1 FROM session_message m
+    WHERE m.session_id = s.id AND m.data LIKE '%$q%'))
+  $filter
+ORDER BY s.time_updated DESC
+LIMIT 25;
+SQL
+}
+
+cmd_open() {
+  local arg="${1:?open needs a session id or a remembered window name}" name="${2:-}"
+  local db row dir title model id="$arg" mid
+  db="$(oc_db)"
+  [[ -f $db ]] || die "open: no opencode db at $db"
+  id="${id//\'/\'\'}"
+  row="$(sqlite3 -readonly -separator $'\x1f' "$db" "SELECT directory, replace(replace(title, char(9), ' '), char(10), ' '), coalesce(json_extract(model, '\$.providerID') || '/' || json_extract(model, '\$.id'), '') FROM session_v2 WHERE id = '$id';")"
+  if [[ -z $row ]]; then
+    mid="$(mapped_id "$arg")"
+    [[ -n $mid ]] || die "open: no session $arg and no remembered window named $arg"
+    id="$mid"
+    row="$(sqlite3 -readonly -separator $'\x1f' "$db" "SELECT directory, replace(replace(title, char(9), ' '), char(10), ' '), coalesce(json_extract(model, '\$.providerID') || '/' || json_extract(model, '\$.id'), '') FROM session_v2 WHERE id = '$id';")"
+    [[ -n $row ]] || die "open: remembered session $id is gone"
+    [[ -n $name ]] || name="$arg"
+  fi
+  IFS=$'\x1f' read -r dir title model <<<"$row"
+  [[ -d $dir ]] || die "open: session directory missing: $dir"
+  [[ -n $name ]] || name="ses-${id: -6}"
+  remember "$name" "$id" "$dir"
+  cmd_spawn "$name" "" "$dir" "$id" >/dev/null
+  printf 'opened %s\n  %s\n  %s\n  %s\n' "$name" "$title" "$dir" "${model:-?}"
+}
+
+# -----------------------------------------------------------------------------
+# State and handoff
+# -----------------------------------------------------------------------------
 
 set_state() {
   local name label
   name="$(tmux display -p -t "$1" '#{window_name}')"
   case "$2" in
-    working) label="#[fg=cyan]$name~ " ;;
-    done) label="#[fg=colour244]$name. " ;;
-    waiting) label="#[fg=yellow bold]$name! #[nobold]" ;;
-    asking) label="#[fg=yellow bold]$name? #[nobold]" ;;
+  working) label="#[fg=cyan]$name~ " ;;
+  done) label="#[fg=colour244]$name. " ;;
+  waiting) label="#[fg=yellow bold]$name! #[nobold]" ;;
+  asking) label="#[fg=yellow bold]$name? #[nobold]" ;;
   esac
   tmux set -w -t "$1" @agent_state "$label"
   tmux list-clients -F '#{client_name}' | xargs -rI{} tmux refresh-client -S -t {}
@@ -185,42 +401,71 @@ windows coordinated by the middleman agent in the window "$SELF_WINDOW". Your sc
 this window's item. When the user asks for something that belongs to the middleman
 (open, close, restart or list agent sessions or windows, the status of other
 sessions, relay a message to another window, start work on another card or ticket,
-the agents menus, the status bar or this tmux setup), do not do it yourself: forward
-the request verbatim with
-  bash $SELF send $SELF_WINDOW "[from $1] <the user's request>"
-and tell the user in one line that the middleman got it. If that command fails,
-tell the user to ask the middleman (prefix a, then m).
+the agents menus, the status bar or this tmux setup), do not do it yourself: tell
+the user to ask the middleman with prefix a, then m.
 EOF
 }
+
+# -----------------------------------------------------------------------------
+# Agent windows
+# -----------------------------------------------------------------------------
 
 # The window's program: the agent, then a shell in the same pane whose history
 # holds the command that resumes the same session (Up, Enter).
 cmd__run() {
-  export AGENT_HANDOFF=""
-  [[ $AGENT_NAME == "$SELF_TITLE" ]] || AGENT_HANDOFF="$(handoff "$AGENT_NAME")"
-  claude $AGENT_RESUME -n "$AGENT_NAME" --settings "$AGENT_HOOKS" --append-system-prompt "$AGENT_HANDOFF" "$AGENT_PROMPT" || true
-  local rc again
-  again="claude --resume \"\$(bash $(printf '%q' "$SELF") session $(printf '%q' "$AGENT_NAME"))\" -n \"\$AGENT_NAME\" --settings \"\$AGENT_HOOKS\" --append-system-prompt \"\$AGENT_HANDOFF\""
+  AGENT_SYSTEM=""
+  # A resumed window with no prompt (open <session>) stays clean: the handoff
+  # only makes sense for a new worker task, where it is prepended to the prompt.
+  if [[ $AGENT_NAME != "$SELF_TITLE" && -n ${AGENT_PROMPT:-} ]]; then
+    AGENT_SYSTEM="$(handoff "$AGENT_NAME")"
+  fi
+  export AGENT_SYSTEM
+  agent || true
+  local rc
   rc="$(mktemp)"
   {
     echo '[ -f ~/.bashrc ] && . ~/.bashrc'
-    printf 'history -s %q\n' "$again"
+    printf 'history -s %q\n' "agent"
     printf 'rm -f %q\n' "$rc"
   } >"$rc"
   exec bash --rcfile "$rc" -i
 }
 
 cmd_spawn() {
-  local name prompt="$2" dir="${3:-$DIR}" t id="${4:-}" resume=""
+  local name prompt="$2" dir="${3:-$DIR}" t id="${4:-}"
   name="$(cmd_name "$1")"
-  if exists "$name"; then echo "open $(target "$name")"; return; fi
-  [[ -n $id ]] || id="$(past_session "$name" "$dir")"
-  [[ -z $id ]] || resume="--resume $id"
+  if exists "$name"; then
+    echo "open $(target "$name")"
+    return
+  fi
+  local mid mdir
+  if [[ -z $id ]]; then
+    mid="$(mapped_id "$name")"
+    if [[ -n $mid ]] && mapped_ok "$name" "$mid"; then
+      id="$mid"
+      mdir="$(mapped_dir "$name")"
+      [[ -n $mdir && -d $mdir ]] && dir="$mdir"
+    fi
+  fi
+  if [[ -z $id && $name != "$SELF_WINDOW" ]]; then
+    id="$(past_session "$name" "$dir")"
+  fi
   # tmux runs this without the user's shell env (keys such as TERMINAL_API_KEY);
-  # an interactive bash loads it from ~/.bashrc before claude starts.
+  # an interactive bash loads it from ~/.bashrc before the agent starts.
+  local seed=""
+  if [[ $name == "$SELF_WINDOW" ]]; then
+    case "$AGENT" in
+    claude) seed="/middleman" ;;
+    opencode) seed="@middleman" ;;
+    *) seed="Load the middleman skill." ;;
+    esac
+  fi
   local args=(-d -P -F '#{session_name}:#{window_index}' -n "$name" -c "$dir"
-    -e "AGENT_NAME=$(title_of "$name")" -e "AGENT_PROMPT=$prompt" -e "AGENT_HOOKS=$(hooks)"
-    -e "AGENT_RESUME=$resume")
+    -e "AGENT_BACKEND=$AGENT" -e "AGENT_SESSION=$id" -e "AGENT_NAME=$(title_of "$name")"
+    -e "AGENT_PROMPT=$prompt" -e "AGENT_HOOKS=$(hooks)" -e "MIDDLEMAN_HOOKS=1"
+    -e "AGENT_SEED=$seed")
+  # Workers are marked; mm stays unmarked so it keeps every command.
+  [[ $name == "$SELF_WINDOW" ]] || args+=(-e "MIDDLEMAN_WORKER=1")
   local run="exec bash -ic $(printf '%q' "exec bash $(printf '%q' "$SELF") _run")"
   if tmux has-session -t "=$SESSION" 2>/dev/null && [[ $name == "$SELF_WINDOW" ]]; then
     t="$(tmux new-window "${args[@]}" -b -t "=$SESSION:^" "$run")"
@@ -231,34 +476,54 @@ cmd_spawn() {
   fi
   tmux set -w -t "$t" automatic-rename off
   tmux set -p -t "$t" @agent_primary 1
-  if [[ $name == "$SELF_WINDOW" ]]; then mkdir -p "${STATE%/*}"; echo "$dir" >"$STATE"; fi
-  local url; url="$(item_url "$name")"
+  if [[ $name == "$SELF_WINDOW" ]]; then
+    mkdir -p "${STATE%/*}"
+    echo "$dir" >"$STATE"
+  fi
+  local url
+  url="$(item_url "$name")"
   [[ -z $url ]] || tmux set -w -t "$t" @agent_url "$url"
+  # Both backends report states: claude through hooks, opencode through the
+  # middleman plugin (MIDDLEMAN_HOOKS=1 above).
   set_state "$t" working
+  remember "$name" "$id" "$dir"
   if [[ -n $id ]]; then echo "resumed $t $id"; else echo "new $t"; fi
 }
 
 # The user may be typing there: a client shows the window, or the agent's input
-# line (the last "❯" line) already has text. With "typed", only the text counts:
-# ask comes from the user, who may be looking at mm.
+# line already has text. With "typed", only the text counts: ask comes from the
+# user, who may be looking at mm. busy TARGET [typed] [BACKEND]
 busy() {
   local win line
   win="$(tmux display -p -t "$1" '#{window_id}')"
-  [[ ${2:-} == typed ]] || ! tmux list-clients -F '#{window_id}' | grep -qx "$win" || return 0
-  # Claude pads the prompt marker with a no-break space.
-  line="$(tmux capture-pane -p -t "$1" | grep '^❯' | tail -1 | sed 's/^❯//; s/\xc2\xa0//g; s/[[:space:]]//g')"
+  [[ ${2:-} == typed ]] || ! tmux list-clients -F '#{window_id}' | grep -qxF "$win" || return 0
+  case "${3:-$AGENT}" in
+  claude)
+    # The input line is the last "❯" line, the marker padded with a no-break
+    # space. An empty prompt shows a dim placeholder ("Try ..."): drop dim runs,
+    # then all styling, before reading it.
+    line="$(tmux capture-pane -e -p -t "$1" |
+      sed 's/\x1b\[2m[^\x1b]*//g; s/\x1b\[[0-9;]*m//g' |
+      grep '^❯' | tail -1 | sed 's/^❯//; s/\xc2\xa0//g; s/[[:space:]]//g')"
+    ;;
+  *)
+    # opencode (unchanged): no "❯" input line, so only the client check applies.
+    line="$(tmux capture-pane -p -t "$1" | grep '^❯' | tail -1 | sed 's/^❯//; s/\xc2\xa0//g; s/[[:space:]]//g')"
+    ;;
+  esac
   [[ -n $line ]]
 }
 
 # A window in an approval or multiple-choice box (@agent_box) takes keystrokes as
 # choices: typed text could pick an option, so send refuses and key must be used.
 cmd_send() {
-  local t; t="$(target "$1")"
+  local t
+  t="$(target "$1")"
   [[ -z "$(tmux show -wv -t "$t" @agent_box 2>/dev/null)" ]] ||
     die "$1 is in an approval or choice box; answer it with key, then send"
-  busy "$t" "${3:-}" && die "$1: the user is in this window or has text in its prompt; not sending"
+  busy "$t" "${3:-}" "$(mapped_backend "$1")" && die "$1: the user is in this window or has text in its prompt; not sending"
   tmux send-keys -t "$t" -l "$2"
-  sleep 0.3  # an Enter right after a long paste gets swallowed
+  sleep 0.3 # an Enter right after a long paste gets swallowed
   tmux send-keys -t "$t" Enter
 }
 
@@ -270,6 +535,10 @@ cmd_peek() {
   tmux capture-pane -p -J -t "$(target "$1")" -S -300 | grep -v '^\s*$' | tail -n "${2:-40}"
 }
 
+# -----------------------------------------------------------------------------
+# Listing
+# -----------------------------------------------------------------------------
+
 # "INDEX ID LABEL" per labeled window, the middleman first.
 windows() {
   tmux list-windows -t "=$SESSION" -F $'#{window_index}\t#{window_id}\t#{@agent_state}\t#{window_name}' 2>/dev/null |
@@ -279,6 +548,10 @@ windows() {
 cmd_list() {
   windows | cut -f1,3 | tr '\t' ' ' | sed 's/#\[[^]]*\]//g'
 }
+
+# -----------------------------------------------------------------------------
+# Server panes
+# -----------------------------------------------------------------------------
 
 # One column right of the agent: the first server splits it (30%), then a front
 # goes above the first backend (or below the last front) and a backend below the
@@ -292,9 +565,12 @@ cmd_serve() {
   first_back="$(awk '$1 == "back" {print $2; exit}' <<<"$list")"
   last_front="$(awk '$1 == "front" {p = $2} END {print p}' <<<"$list")"
   last="$(tail -1 <<<"$list" | cut -d' ' -f2)"
-  if [[ -z $list ]]; then split=(-h -l 30% -t "$(target "$name")")
-  elif [[ $role == front && -n $first_back ]]; then split=(-v -b -t "$first_back")
-  elif [[ $role == front ]]; then split=(-v -t "$last_front")
+  if [[ -z $list ]]; then
+    split=(-h -l 30% -t "$(target "$name")")
+  elif [[ $role == front && -n $first_back ]]; then
+    split=(-v -b -t "$first_back")
+  elif [[ $role == front ]]; then
+    split=(-v -t "$last_front")
   else split=(-v -t "$last"); fi
   pane="$(tmux split-window -d -P -F '#{pane_id}' "${split[@]}" -c "$dir" \
     "exec bash -ic $(printf '%q' "$cmd; exec bash -i")")"
@@ -306,7 +582,7 @@ cmd_serve() {
 cmd_unserve() {
   local role pane
   while read -r role pane; do
-    [[ -n $pane && ( -z ${2:-} || $role == "$2" ) ]] && tmux kill-pane -t "$pane"
+    [[ -n $pane && (-z ${2:-} || $role == "$2") ]] && tmux kill-pane -t "$pane"
   done < <(servers "$1")
   even_servers "$1"
 }
@@ -317,13 +593,17 @@ even_servers() {
   n=${#panes[@]}
   ((n > 0)) || return 0
   tmux resize-pane -t "${panes[0]}" -x 30%
-  h=$(( $(tmux display -p -t "${panes[0]}" '#{window_height}') / n ))
+  h=$(($(tmux display -p -t "${panes[0]}" '#{window_height}') / n))
   for pane in "${panes[@]}"; do
     i=$((i + 1))
     ((i < n)) && tmux resize-pane -t "$pane" -y "$h"
   done
   return 0
 }
+# -----------------------------------------------------------------------------
+# Adopt and kill
+# -----------------------------------------------------------------------------
+
 cmd_adopt() {
   local win="=$SESSION:$1" name="$2" pane url
   pane="$(tmux display -p -t "$win.0" '#{pane_id}')" || die "no window $1 in $SESSION"
@@ -338,7 +618,12 @@ cmd_kill() {
   tmux kill-window -t "$(target "$1")"
 }
 
-# Runs from tmux (run-shell -b), so it outlives the window it closes.
+# -----------------------------------------------------------------------------
+# Restart
+# -----------------------------------------------------------------------------
+
+# Runs from tmux (run-shell -b), so it outlives the window it closes. restart
+# itself is guarded; _restart is internal and has no pane to check.
 cmd_restart() {
   local name="$1" wait=0 env
   [[ $(tmux display -p -t "${TMUX_PANE:-none}" '#{window_name}' 2>/dev/null) == "$name" ]] && wait=20
@@ -355,22 +640,59 @@ cmd__restart() {
   while read -r c; do [[ -n $c ]] && tmux switch-client -c "$c" -t "$t"; done <<<"$clients"
 }
 
+# -----------------------------------------------------------------------------
+# Ask
+# -----------------------------------------------------------------------------
+
+# Wait for the agent's TUI before typing (opencode footer / claude prompt).
+wait_ready() {
+  local pane i
+  pane="$(target "$1")"
+  for i in $(seq 1 150); do
+    case "$AGENT" in
+    opencode)
+      tmux capture-pane -p -t "$pane" 2>/dev/null | grep -qE 'ctrl\+p commands|Build ' && return 0
+      ;;
+    claude)
+      tmux capture-pane -p -t "$pane" 2>/dev/null | grep -q '^❯' && return 0
+      ;;
+    esac
+    sleep 0.2
+  done
+  return 0
+}
+
 cmd_ask() {
-  local text out; text="$(tmux show-buffer -b middleman)"
-  # Without a profile env, mm starts where it last ran (never in a folder Claude
-  # has to ask to trust), else in the active pane's folder.
+  local text out
+  text="$(tmux show-buffer -b middleman 2>/dev/null)" ||
+    die "no buffer 'middleman'; ask is run from the menu (prefix a, then m)"
+  # Without a profile env, start mm in the caller's pane; the last mm folder is
+  # only a fallback (e.g. a run-shell with no client).
   if [[ -z ${MIDDLEMAN_DIR:-} ]]; then
-    DIR="$(cat "$STATE" 2>/dev/null || true)"
-    [[ -d $DIR ]] || DIR="$(tmux display -p '#{pane_current_path}')"
+    DIR="$(tmux display -p '#{pane_current_path}' 2>/dev/null || true)"
+    [[ -d $DIR ]] || DIR="$(cat "$STATE" 2>/dev/null || true)"
+    [[ -d $DIR ]] || DIR="$PWD"
   fi
   tmux delete-buffer -b middleman
   if exists "$SELF_WINDOW"; then
     out="$(cmd_send "$SELF_WINDOW" "$text" typed 2>&1)" || tmux display-message "$out"
   else
-    cmd_spawn "$SELF_WINDOW" "/middleman $text" >/dev/null
-    tmux display-message "middleman: starting in $DIR"
+    # Fresh mm: the wrapper seeds the session with the remembered model and the
+    # middleman skill; the ask is the first real prompt after that.
+    cmd_spawn "$SELF_WINDOW" "" >/dev/null
+    wait_ready "$SELF_WINDOW"
+    out="$(cmd_send "$SELF_WINDOW" "$text" typed 2>&1)" || {
+      tmux display-message "$out"
+      return
+    }
+    sleep 0.6
+    tmux send-keys -t "$(target "$SELF_WINDOW")" Enter
   fi
 }
+
+# -----------------------------------------------------------------------------
+# Menu
+# -----------------------------------------------------------------------------
 
 cmd_menu() {
   local args=() i=0 id label key cur name url plain
@@ -396,7 +718,12 @@ cmd_menu() {
   tmux display-menu -c "$1" -T '#[align=centre]Agents' -x C -y C -- "${args[@]}"
 }
 
-# A turn that ends asking the user something waits on a reply, not on a key.
+# -----------------------------------------------------------------------------
+# Hook entry point
+# -----------------------------------------------------------------------------
+
+# Called by the claude hooks and by config/opencode/plugin/middleman.ts. A turn
+# that ends asking the user something waits on a reply, not on a key.
 
 cmd_hook() {
   local state="$1"
@@ -412,7 +739,34 @@ cmd_hook() {
   set_state "$TMUX_PANE" "$state"
 }
 
-case "${1:-}" in
-  spawn | find | name | send | key | peek | list | kill | restart | _restart | _run | session | serve | unserve | ask | menu | hook | adopt) cmd="$1"; shift; "cmd_$cmd" "$@" ;;
-  *) sed -n '3,20p' "$SELF"; exit 1 ;;
-esac
+# -----------------------------------------------------------------------------
+# Dispatch
+# -----------------------------------------------------------------------------
+
+# Windows spawned by this script carry MIDDLEMAN_WORKER=1 and may only report
+# states. The mm, the user's shells and hand-opened windows are unmarked and may
+# run every command.
+if [[ ${MIDDLEMAN_WORKER:-} == 1 ]]; then
+  case "${1:-}" in
+  hook | _run)
+    cmd="$1"
+    shift
+    "cmd_$cmd" "$@"
+    ;;
+  *)
+    die "this session was spawned by the middleman; ask it with prefix a, then m"
+    ;;
+  esac
+else
+  case "${1:-}" in
+  spawn | find | name | send | key | peek | list | kill | restart | _restart | _run | session | serve | unserve | ask | menu | hook | adopt | backend | search | open)
+    cmd="$1"
+    shift
+    "cmd_$cmd" "$@"
+    ;;
+  *)
+    usage
+    exit 1
+    ;;
+  esac
+fi
