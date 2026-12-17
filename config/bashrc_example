@@ -85,6 +85,7 @@ alias grep='grep --color=auto'
 
 # Functions
 o() { (xdg-open "$@" >/dev/null 2>&1 &) }
+calc() { awk "BEGIN {print $*}"; }
 
 # Show git branch name
 source /usr/share/git/completion/git-prompt.sh
