@@ -52,6 +52,14 @@ o = zoom -1
 # Rotate Clockwise by 90 degrees
 <Ctrl+r> = rotate by 90
 
+# Fine rotation
+<comma> = rotate by -1
+<period> = rotate by 1
+<Shift+less> = rotate by -10
+<Shift+greater> = rotate by 10
+<Ctrl+Shift+R> = rotate by -90
+<BackSpace> = rotate to 0
+
 # Other commands
 x = close
 f = fullscreen
