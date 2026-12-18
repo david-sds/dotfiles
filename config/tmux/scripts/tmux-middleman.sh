@@ -9,8 +9,8 @@
 #                            session takes NAME as its title and is remembered
 #   find NAME [DIR]          "open TARGET", "resume SESSION_ID" or nothing
 #   session NAME [DIR]       id of the past session titled NAME
-#   search TERM [DIR]        list opencode sessions matching TERM in title or
-#                            messages, across every directory (or just DIR)
+#   search TERM [DIR]        list opencode or kiro sessions matching TERM in title
+#                            or messages, across every directory (or just DIR)
 #   open ID|NAME [NAME]      open a session by id or by a remembered window name,
 #                            in the session's own directory
 #   name TEXT                canonical name: <prefix><id> by MIDDLEMAN_PREFIXES,
@@ -19,13 +19,18 @@
 #   key NAME KEY...          raw tmux keys (Escape, Enter, 1, 2...)
 #   peek NAME [LINES]        last lines of the window
 #   list                     windows and their state
+#   summary [--new]          one line per agent window: state, time in it, and its
+#                            last summary; --new only the windows whose state
+#                            changed since the last call
 #   kill NAME                close the window
-#   backend opencode|claude  make that agent the machine default: tmux local
+#   backend opencode|claude|kiro
+#                            make that agent the machine default: tmux local
 #                            conf, ~/.bashrc and the live tmux environment
 #   adopt WINDOW NAME        list a window the user opened in the session by hand:
 #                            rename it, mark its first pane as the agent's, set the
 #                            source and the done state (the hooks take over from there)
-#   source NAME [REF]        set where the window's item comes from (URL or file),
+#   source NAME [REF]        set the page that defines the task (ticket, card, doc
+#                            or spec; never a code folder),
 #                            or print it
 #   restart NAME PROMPT [SESSION_ID]
 #                            close and spawn again (picks up new hooks), resuming SESSION_ID
@@ -41,7 +46,8 @@
 #   menu CLIENT              menu on CLIENT (prefix a): m asks the middleman, o opens
 #                            the current window's source, 1-9 jump
 #                            to the agent windows from any session
-#   hook STATE               called by the agent's hooks: working, done, waiting, asking
+#   hook STATE               called by the agent's hooks: working, done, waiting,
+#                            asking, session (kiro SessionStart: stores the id)
 #
 # The agent runs in the window's left pane (@agent_primary); send, key and peek
 # always go there, whatever pane is active. Servers it starts live right of it.
@@ -49,7 +55,9 @@
 # the same session, so closing the agent does not close the window.
 #
 # Each window keeps its status bar label in the window option @agent_state, so
-# a closed window leaves the bar with it.
+# a closed window leaves the bar with it. @agent_summary holds the last line
+# "SUMMARY: ... | NEEDS: ..." the agent wrote (asked by handoff, only when the task
+# moved) and @agent_at when the state last changed.
 #
 # Project specifics come from the caller's environment, set by the project profile:
 #   MIDDLEMAN_DIR          folder of new agents and of "mm" (default: the
@@ -74,6 +82,13 @@
 # server and pane. Auto-approved permissions are debounced there, so they do not
 # blink the "waiting" label.
 #
+# kiro (kiro-cli) gets the same states from global hooks: spawn and `backend kiro`
+# write ${KIRO_HOME:-~/.kiro}/hooks/middleman.json, inert outside the tmux session
+# "middleman". SessionStart/UserPromptSubmit/PreToolUse user_input/PostToolUse/
+# PermissionRequest/Stop map to session/working/asking/working/waiting/done. Kiro
+# has no title flag, so SessionStart stores the session id under the window name
+# (that is how the name resumes it later); the handoff is prefixed to the first prompt.
+#
 # Windows spawned by this script are marked MIDDLEMAN_WORKER=1 and may only
 # report states (hook, _run); every other command is reserved for the mm, the
 # user's shells and hand-opened windows, which are unmarked.
@@ -89,8 +104,8 @@
 #
 # The middleman's own window (mm) always comes first in list, menu and bar.
 #
-# Another machine needs: tmux, iconv, the `agent` wrapper and its CLI (claude or
-# opencode) on PATH, this script linked at ~/.config/tmux/scripts/, the status bar
+# Another machine needs: tmux, iconv, jq, the `agent` wrapper and its CLI (claude,
+# opencode or kiro-cli) on PATH, this script linked at ~/.config/tmux/scripts/, the status bar
 # printing each window's @agent_state, a "prefix a" binding that runs
 # `menu '#{client_name}'`, a MouseDown1Status binding that switches to the label's
 # #{mouse_status_range}, and the env the agents need (API keys...) exported in
@@ -111,7 +126,8 @@ DIR="${MIDDLEMAN_DIR:-$PWD}"
 # Backend for new sessions and lookups: env, then the tmux machine default,
 # then opencode. Reading tmux lets an existing mm pick up `backend` at once.
 AGENT="${MIDDLEMAN_AGENT:-}"
-if [ -z "$AGENT" ]; then
+# The menu does not use it and has to open fast.
+if [[ -z $AGENT && ${1:-} != *menu ]]; then
   AGENT="$(tmux show-environment -g MIDDLEMAN_AGENT 2>/dev/null | sed -n 's/^MIDDLEMAN_AGENT=//p')" || true
 fi
 AGENT="${AGENT:-opencode}"
@@ -130,7 +146,7 @@ die() {
   exit 1
 }
 
-usage() { sed -n '3,22p' "$SELF"; }
+usage() { sed -n '3,4p;5,/^#$/p' "$SELF"; }
 
 # -----------------------------------------------------------------------------
 # Machine-default backend
@@ -184,8 +200,9 @@ write_bashrc() {
 
 cmd_backend() {
   local agent="${1:-}"
-  [[ $agent == opencode || $agent == claude ]] ||
-    die "backend: expected opencode or claude"
+  [[ $agent == opencode || $agent == claude || $agent == kiro ]] ||
+    die "backend: expected opencode, claude or kiro"
+  [[ $agent != kiro ]] || install_kiro_hooks
   write_local_conf "$agent"
   write_bashrc "$agent"
   # Apply to the running server; without one, the conf does it at next start.
@@ -209,6 +226,44 @@ hooks() {
   "Notification": [{"matcher": "permission_prompt", "hooks": [{"type": "command", "command": "bash $SELF hook waiting"}]}]
 }}
 EOF
+}
+
+kiro_home() { echo "${KIRO_HOME:-$HOME/.kiro}"; }
+
+# Path of a kiro session's session.json, whatever its workspace folder.
+kiro_session_file() {
+  local f
+  for f in "$(kiro_home)"/sessions/*/"$1"/session.json; do
+    [[ -f $f ]] && { echo "$f"; return; }
+  done
+  return 0
+}
+
+# Kiro adds a hook's stdout to the agent's context and a non-zero exit blocks
+# PreToolUse and UserPromptSubmit, so every command stays silent and succeeds.
+kiro_hooks() {
+  local cmd
+  printf -v cmd 'bash %q hook' "$SELF"
+  jq -n --arg c "$cmd" '
+    def h($name; $trigger; $state; $matcher):
+      {name: $name, trigger: $trigger,
+       action: {type: "command", command: "\($c) \($state) >/dev/null 2>&1 || true"},
+       timeout: 10} + (if $matcher == "" then {} else {matcher: $matcher} end);
+    {version: "v1", hooks: [
+      h("middleman-session"; "SessionStart"; "session"; ""),
+      h("middleman-working"; "UserPromptSubmit"; "working"; ""),
+      h("middleman-asking"; "PreToolUse"; "asking"; "user_input"),
+      h("middleman-tool-done"; "PostToolUse"; "working"; ""),
+      h("middleman-waiting"; "PermissionRequest"; "waiting"; ""),
+      h("middleman-done"; "Stop"; "done"; "")]}'
+}
+
+install_kiro_hooks() {
+  local file new
+  file="$(kiro_home)/hooks/middleman.json"
+  new="$(kiro_hooks)" || die "kiro: cannot build hooks"
+  [[ -f $file ]] && cmp -s <(printf '%s\n' "$new") "$file" && return 0
+  printf '%s\n' "$new" | atomic_write "$file" || die "kiro: cannot write $file"
 }
 
 # -----------------------------------------------------------------------------
@@ -300,6 +355,10 @@ mapped_backend() {
 mapped_ok() { # name id
   local db n
   [ "$(mapped_backend "$1")" = "$AGENT" ] || return 1
+  if [ "$AGENT" = kiro ]; then
+    [ -n "$(kiro_session_file "$2")" ]
+    return
+  fi
   [ "$AGENT" = opencode ] || return 0
   db="$(oc_db)"
   [ -f "$db" ] || return 0
@@ -341,7 +400,7 @@ cmd_find() {
 # scan (fast enough at this size; the FTS sidecar is the upgrade path).
 oc_db() { echo "${OPENCODE_DB:-$HOME/.local/share/opencode/opencode.db}"; }
 
-cmd_search() {
+oc_search() {
   local term="${1:?search needs a term}" dir="${2:-}"
   local q d filter="" db
   db="$(oc_db)"
@@ -370,7 +429,7 @@ LIMIT 25;
 SQL
 }
 
-cmd_open() {
+oc_open() {
   local arg="${1:?open needs a session id or a remembered window name}" name="${2:-}"
   local db row dir title model id="$arg" mid
   db="$(oc_db)"
@@ -393,6 +452,76 @@ cmd_open() {
   printf 'opened %s\n  %s\n  %s\n  %s\n' "$name" "$title" "$dir" "${model:-?}"
 }
 
+# Kiro keeps one folder per session under sessions/<workspace-hash>/. Main
+# sessions only (subagents have a parent), newest first, optionally under DIR:
+# "file,id,dir,title,updated,model" per line, separated by \x1f (empty fields
+# must not collapse).
+kiro_sessions() {
+  local root
+  root="$(kiro_home)/sessions"
+  compgen -G "$root/*/sess_*/session.json" >/dev/null || return 0
+  jq -r --arg d "${1:-}" '
+    select((.parentSessionId // "") == "" and .createdReason != "subagent")
+    | ((.workspacePaths // []) + (.rootPaths // [])) as $p
+    | select($d == "" or ($p | any(. == $d or startswith($d + "/"))))
+    | [input_filename, .id, ($p[0] // ""), ((.title // "") | gsub("[\t\n]"; " ")),
+       (.lastModifiedAt // ""), (.modelId // "")] | join("\u001f")' \
+    "$root"/*/sess_*/session.json 2>/dev/null | sort -t$'\x1f' -k5,5 -r
+}
+
+kiro_search() {
+  local term="$1" dir="${2:-}" file id d title upd model n=0 shown
+  [[ -n $dir ]] && dir="$(realpath -m -- "$dir")"
+  while IFS=$'\x1f' read -r file id d title upd model; do
+    if [[ ${title,,} != *"${term,,}"* ]] &&
+      ! grep -qiF -- "$term" "$(dirname -- "$file")/messages.jsonl" 2>/dev/null; then
+      continue
+    fi
+    shown="$(date -d "$upd" '+%F %T' 2>/dev/null)" || shown="$upd"
+    printf '%s\t%s\t%s\t%s\t%s\n' "$id" "$d" "$title" "$shown" "$model"
+    ((++n < 25)) || break
+  done < <(kiro_sessions "$dir")
+}
+
+kiro_open() {
+  local arg="$1" name="${2:-}" id="$1" f mid dir title model
+  f="$(kiro_session_file "$id")"
+  if [[ -z $f ]]; then
+    mid="$(mapped_id "$arg")"
+    [[ -n $mid ]] || die "open: no session $arg and no remembered window named $arg"
+    id="$mid"
+    f="$(kiro_session_file "$id")"
+    [[ -n $f ]] || die "open: remembered session $id is gone"
+    [[ -n $name ]] || name="$arg"
+  fi
+  dir="$(jq -r '(.workspacePaths // [])[0] // (.rootPaths // [])[0] // ""' "$f")"
+  title="$(jq -r '(.title // "") | gsub("[\t\n]"; " ")' "$f")"
+  model="$(jq -r '.modelId // ""' "$f")"
+  [[ -d $dir ]] || die "open: session directory missing: $dir"
+  [[ -n $name ]] || name="ses-${id: -6}"
+  remember "$name" "$id" "$dir"
+  cmd_spawn "$name" "" "$dir" "$id" >/dev/null
+  printf 'opened %s\n  %s\n  %s\n  %s\n' "$name" "$title" "$dir" "${model:-?}"
+}
+
+cmd_search() {
+  local term="${1:?search needs a term}"
+  case "$AGENT" in
+  opencode) oc_search "$@" ;;
+  kiro) kiro_search "$@" ;;
+  *) oc_search "$@" ;;
+  esac
+}
+
+cmd_open() {
+  : "${1:?open needs a session id or a remembered window name}"
+  case "$AGENT" in
+  opencode) oc_open "$@" ;;
+  kiro) kiro_open "$@" ;;
+  *) oc_open "$@" ;;
+  esac
+}
+
 # -----------------------------------------------------------------------------
 # State and handoff
 # -----------------------------------------------------------------------------
@@ -406,6 +535,7 @@ set_state() {
   waiting) label="#[fg=yellow bold]$name! #[nobold]" ;;
   asking) label="#[fg=yellow bold]$name? #[nobold]" ;;
   esac
+  [[ $(tmux show -wqv -t "$1" @agent_state) == "$label" ]] || tmux set -w -t "$1" @agent_at "$(date +%s)"
   tmux set -w -t "$1" @agent_state "$label"
   tmux list-clients -F '#{client_name}' | xargs -rI{} tmux refresh-client -S -t {}
 }
@@ -420,6 +550,14 @@ this window's item. When the user asks for something that belongs to the middlem
 sessions, relay a message to another window, start work on another card or ticket,
 the agents menus, the status bar or this tmux setup), do not do it yourself: tell
 the user to ask the middleman with prefix a, then m.
+When something you did in the turn changes where the task stands (code done, tests
+run, PR opened, cause found, now blocked on the user), end the turn with one last
+line, a quick report for the middleman's overview. A turn that only talks, answers
+or explains has no such line:
+SUMMARY: <where it stands, up to 10 words> | NEEDS: <what you need from the user, or nothing>
+Write it from what you already know: no analysis, no extra commands. Labels in
+English, the rest in the user's language. Skip it when the message is a text for
+the user to copy.
 EOF
 }
 
@@ -442,6 +580,9 @@ cmd__run() {
   rc="$(mktemp)"
   {
     echo '[ -f ~/.bashrc ] && . ~/.bashrc'
+    # Resumed by hand (claude --resume ID), it must still report its state.
+    [[ $AGENT != claude || -z ${AGENT_HOOKS:-} ]] ||
+      echo 'claude() { command claude --settings "$AGENT_HOOKS" "$@"; }'
     printf 'history -s %q\n' "agent"
     printf 'rm -f %q\n' "$rc"
   } >"$rc"
@@ -467,6 +608,7 @@ cmd_spawn() {
   if [[ -z $id && $name != "$SELF_WINDOW" ]]; then
     id="$(past_session "$name" "$dir")"
   fi
+  [[ $AGENT != kiro ]] || install_kiro_hooks
   # tmux runs this without the user's shell env (keys such as TERMINAL_API_KEY);
   # an interactive bash loads it from ~/.bashrc before the agent starts.
   local seed=""
@@ -474,6 +616,7 @@ cmd_spawn() {
     case "$AGENT" in
     claude) seed="/middleman" ;;
     opencode) seed="@middleman" ;;
+    kiro) seed="Read ~/Core/vault/src/skills/middleman.md and act as the middleman it describes." ;;
     *) seed="Load the middleman skill." ;;
     esac
   fi
@@ -524,7 +667,7 @@ busy() {
       grep '^❯' | tail -1 | sed 's/^❯//; s/\xc2\xa0//g; s/[[:space:]]//g')"
     ;;
   *)
-    # opencode (unchanged): no "❯" input line, so only the client check applies.
+    # opencode and kiro (unchanged): no "❯" input line, so only the client check applies.
     line="$(tmux capture-pane -p -t "$1" | grep '^❯' | tail -1 | sed 's/^❯//; s/\xc2\xa0//g; s/[[:space:]]//g')"
     ;;
   esac
@@ -559,11 +702,32 @@ cmd_peek() {
 # "INDEX ID LABEL" per labeled window, the middleman first.
 windows() {
   tmux list-windows -t "=$SESSION" -F $'#{window_index}\t#{window_id}\t#{@agent_state}\t#{window_name}' 2>/dev/null |
-    awk -F'\t' -v OFS='\t' -v me="$SELF_WINDOW" '$3 != "" {print ($4 == me ? 0 : 1), $1, $2, $3}' | sort -k1,1n -k2,2n | cut -f2-
+    awk -F'\t' -v OFS='\t' -v me="$SELF_WINDOW" '
+      $3 == "" { next }
+      $4 == me { print $1, $2, $3; next }
+      { rest = rest $1 OFS $2 OFS $3 "\n" }
+      END { printf "%s", rest }'
 }
 
 cmd_list() {
   windows | cut -f1,3 | tr '\t' ' ' | sed 's/#\[[^]]*\]//g'
+}
+
+cmd_summary() {
+  local id label at text read age now
+  now="$(date +%s)"
+  read="$(tmux show -qv -t "=$SESSION:" @summary_read)"
+  while IFS=$'\t' read -r _ id label; do
+    label="$(sed 's/#\[[^]]*\]//g; s/ *$//' <<<"$label")"
+    [[ $label != "$SELF_WINDOW"? ]] || continue
+    at="$(tmux show -wqv -t "$id" @agent_at)"
+    [[ ${1:-} != --new || ${at:-$now} -ge ${read:-0} ]] || continue
+    text="$(tmux show -wqv -t "$id" @agent_summary)"
+    age=$(((now - ${at:-$now}) / 60))
+    ((age < 60)) && age="${age}min" || age="$((age / 60))h$(printf '%02d' $((age % 60)))"
+    printf '%s %s %s\n' "$label" "$age" "${text:-(no summary yet)}"
+  done < <(windows)
+  tmux set -t "=$SESSION:" @summary_read "$now"
 }
 
 # -----------------------------------------------------------------------------
@@ -675,6 +839,13 @@ wait_ready() {
     claude)
       tmux capture-pane -p -t "$pane" 2>/dev/null | grep -q '^❯' && return 0
       ;;
+    kiro)
+      # SessionStart stored the id: the session exists, give the TUI a moment to draw.
+      if [[ -n "$(tmux show -pqv -t "$pane" @agent_session)" ]]; then
+        sleep 1
+        return 0
+      fi
+      ;;
     esac
     sleep 0.2
   done
@@ -713,28 +884,173 @@ cmd_ask() {
 # Menu
 # -----------------------------------------------------------------------------
 
+# No forks here or in _menu's drawing: the menu has to open at once.
+# Sets REPLY to $1 without its #[...] styles.
+untag() {
+  REPLY="$1"
+  while [[ $REPLY == *'#['*']'* ]]; do REPLY="${REPLY%%'#['*}${REPLY#*'#['*']'}"; done
+}
+
+# Sets REPLY to $1 with the label styles of set_state as terminal colors.
+colored() {
+  local l="${1//'#[fg=cyan]'/$'\e[36m'}"
+  l="${l//'#[fg=yellow bold]'/$'\e[1;33m'}"
+  l="${l//'#[fg=colour244]'/$'\e[38;5;244m'}"
+  untag "$l"
+}
+
+# The menu is a modal floating pane drawn here, not display-menu: there an item's own color
+# also wins on the selected row, which must be all yellow with black text.
 cmd_menu() {
-  local args=() i=0 id label key cur name src plain
-  cur="$(tmux display -p -c "$1" '#{window_id}')"
-  name="$(tmux display -p -c "$1" '#{window_name}')"
-  src="$(tmux display -p -c "$1" '#{@agent_source}')"
-  args+=("-Middleman" "" "")
-  args+=("Ask" m "command-prompt -p 'Ask middleman:' { set-buffer -b middleman '%%%' ; run-shell -b 'bash $SELF ask' }")
-  if [[ -n $src ]]; then
-    args+=("" "-This window: $name" "" "")
-    args+=("Open source" o "run-shell -b 'xdg-open $(printf '%q' "$src") >/dev/null 2>&1'")
+  local client="$1" labels=() keys=() acts=() i=0 id label key cur name src tmp pick w=16 note part row word at pane cols lines h
+  add() { labels+=("$1") keys+=("$2") acts+=("$3"); }
+  { read -r pane cols lines cur; IFS= read -r name; IFS= read -r src; IFS= read -r note; } < <(
+    tmux display -p -c "$client" '#{pane_id} #{window_width} #{window_height} #{window_id}' \; \
+      display -p -c "$client" '#{window_name}' \; display -p -c "$client" '#{@agent_source}' \; \
+      display -p -c "$client" '#{@agent_summary}'
+  )
+  [[ $name != "$SELF_WINDOW" ]] || note=""
+  add "-Middleman" "" ""
+  add "Ask" m ask
+  if [[ -n $src$note ]]; then
+    add "" "" ""
+    add "-This window: $name" "" ""
+    [[ -z $src ]] || add "Open spec" o source
   fi
-  args+=("" "-Go to" "" "")
+  at=${#labels[@]}
+  add "" "" ""
+  add "-Go to" "" ""
   while IFS=$'\t' read -r _ id label; do
     i=$((i + 1)) key=""
     ((i > 9)) || key=$i
     label="${label%% }"
     [[ $id == "$cur" ]] && label="$label <"
-    plain="$(sed 's/#\[[^]]*\]//g' <<<"$label")"
-    ((${#plain} >= 16)) || label="$label$(printf '%*s' $((16 - ${#plain})) '')"
-    args+=("$label" "$key" "switch-client -t $id")
+    add "$label" "$key" "$id"
   done < <(windows)
-  tmux display-menu -c "$1" -T '#[align=centre]Agents' -x C -y C -- "${args[@]}"
+
+  for label in "${labels[@]}"; do
+    untag "$label"
+    ((${#REPLY} <= w)) || w=${#REPLY}
+  done
+  w=$((w + 6))
+
+  # The window's summary goes under its header, wrapped to the width the items
+  # already take, as header rows (not selectable).
+  if [[ -n $note ]]; then
+    local wrapped=("-") # the summary opens with a blank row
+    set -f
+    for part in "${note%% | NEEDS: *}" "needs: ${note##* | NEEDS: }"; do
+      [[ $part != needs:* || ($note == *' | NEEDS: '* && ${part,,} != 'needs: nothing') ]] || continue
+      row=""
+      for word in $part; do
+        if [[ -n $row ]] && ((${#row} + ${#word} + 1 > w - 2)); then
+          wrapped+=("-$row") row=""
+        fi
+        row+="${row:+ }$word"
+        while ((${#row} > w - 2)); do wrapped+=("-${row:0:w - 2}") row="${row:w - 2}"; done
+      done
+      [[ -z $row ]] || wrapped+=("-$row")
+    done
+    set +f
+    labels=("${labels[@]:0:at}" "${wrapped[@]}" "${labels[@]:at}")
+    keys=("${keys[@]:0:at}" "${wrapped[@]/*/}" "${keys[@]:at}")
+    acts=("${acts[@]:0:at}" "${wrapped[@]/*/}" "${acts[@]:at}")
+  fi
+  tmp="$(mktemp)"
+  for i in "${!labels[@]}"; do printf '%s\x1f%s\n' "${labels[i]}" "${keys[i]}"; done >"$tmp"
+  w=$((w + 2)) h=$((${#labels[@]} + 2))
+  # -O modal, -C closes on a click outside, -A shows it over a zoomed pane, -W waits.
+  tmux new-pane -OCAW -t "$pane" -T Agents -x "$w" -y "$h" \
+    -X $(((cols - w) / 2)) -Y $(((lines - h) / 2)) \
+    -s 'bg=themedarkgrey,fg=themewhite' -S 'bg=themedarkgrey,fg=themelightgrey' \
+    bash "$SELF" _menu "$tmp" $((w - 2)) || true
+  pick="$(sed -n 's/^pick=//p' "$tmp")"
+  rm -f "$tmp"
+  [[ -n $pick ]] || return 0
+  case "${acts[pick]}" in
+  ask) tmux command-prompt -t "$client" -p 'Ask middleman:' "set-buffer -b middleman '%%%' ; run-shell -b 'bash $SELF ask'" ;;
+  source) tmux run-shell -b "xdg-open $(printf '%q' "$src") >/dev/null 2>&1" ;;
+  *) tmux switch-client -c "$client" -t "${acts[pick]}" ;;
+  esac
+}
+
+# Runs inside the menu's pane: draws the items of FILE ("label<US>key" per line; an
+# empty label is a separator, a leading "-" a header) and appends "pick=INDEX".
+cmd__menu() {
+  local file="$1" w="$2" labels=() keys=() plain=() ansi=() rows=() cur=0 r i k l rest b y rule
+  printf -v rule '%*s' "$w" ''
+  rule="${rule// /─}"
+  while IFS=$'\x1f' read -r l k; do
+    labels+=("$l") keys+=("$k")
+    untag "$l"
+    plain+=("$REPLY")
+    colored "$l"
+    ansi+=("$REPLY")
+    [[ -z $l || $l == -* ]] || rows+=($((${#labels[@]} - 1)))
+  done <"$file"
+
+  line() { # INDEX SELECTED
+    local pad hint="${keys[$1]:+(${keys[$1]})}" text="${plain[$1]}"
+    printf '\e[%d;1H\e[0m' $(($1 + 1))
+    if [[ -z $text ]]; then
+      printf '\e[2m%s\e[0m' "$rule"
+      return
+    fi
+    pad=$((w - 2 - ${#text} - ${#hint}))
+    if [[ $text == -* ]]; then
+      printf ' \e[2m%s\e[0m' "${text#-}"
+    elif [[ $2 == 1 ]]; then
+      printf '\e[48;2;184;134;11m\e[38;2;0;0;0m %s%*s%s \e[0m' "$text" "$pad" '' "$hint"
+    else
+      printf ' %s\e[0m%*s%s ' "${ansi[$1]}" "$pad" '' "$hint"
+    fi
+  }
+  move() {
+    line "${rows[cur]}" 0
+    cur=$((($1 + ${#rows[@]}) % ${#rows[@]}))
+    line "${rows[cur]}" 1
+  }
+  pick() {
+    printf 'pick=%s\n' "$1" >>"$file"
+    exit 0
+  }
+
+  stty -echo
+  # Cursor and wrap off, mouse motion reported.
+  printf '\e[?25l\e[?7l\e[?1003h\e[?1006h'
+  for i in "${!labels[@]}"; do line "$i" 0; done
+  move 0
+  while IFS= read -rsN1 k; do
+    case "$k" in
+    $'\e')
+      rest=""
+      while IFS= read -rsN1 -t 0.02 l; do
+        rest+="$l"
+        case "$rest" in '[' | O) ;; *[A-Za-z]) break ;; esac
+      done
+      case "$rest" in
+      '[A' | OA) move $((cur - 1)) ;;
+      '[B' | OB) move $((cur + 1)) ;;
+      '[<'*)
+        IFS=';' read -r b _ y <<<"${rest#'[<'}"
+        for r in "${!rows[@]}"; do
+          ((rows[r] + 1 == ${y%[Mm]})) || continue
+          [[ $r == "$cur" ]] || move "$r"
+          [[ $b != 0 || $y != *m ]] || pick "${rows[r]}"
+        done
+        ;;
+      '') exit 0 ;;
+      esac
+      ;;
+    q) exit 0 ;;
+    k) move $((cur - 1)) ;;
+    j) move $((cur + 1)) ;;
+    $'\n' | $'\r') pick "${rows[cur]}" ;;
+    *)
+      for i in "${rows[@]}"; do [[ ${keys[i]} != "$k" ]] || pick "$i"; done
+      ;;
+    esac
+  done
 }
 
 # -----------------------------------------------------------------------------
@@ -744,10 +1060,56 @@ cmd_menu() {
 # Called by the claude hooks and by config/opencode/plugin/middleman.ts. A turn
 # that ends asking the user something waits on a reply, not on a key.
 
+# Keeps the SUMMARY line of the reply that just ended, from the Stop hook's JSON. A
+# reply without it (plain conversation) leaves the last summary in place.
+kiro_last_reply() { # session id
+  local f
+  f="$(kiro_session_file "$1")"
+  [[ -n $f ]] || return 0
+  jq -rs '
+    map(.payload) as $m
+    | ([range(0; $m | length) | select($m[.].type == "user")] | last // -1) as $u
+    | $m[$u + 1:] | map(select(.type == "assistant" and .operationType != "Reasoning")
+      | (.content | if type == "string" then . elif type == "array" then map(.text? // "") | join("") else "" end))
+    | join("\n")' < <(tail -n 1000 -- "$(dirname -- "$f")/messages.jsonl") 2>/dev/null || true
+}
+
+set_summary() {
+  local text reply
+  [[ $2 == done ]] || return 0
+  reply="$(jq -r '.last_assistant_message // ""' <<<"$3")"
+  if [[ -z $reply ]]; then
+    reply="$(jq -r '.session_id // ""' <<<"$3")"
+    [[ -z $reply ]] || reply="$(kiro_last_reply "$reply")"
+  fi
+  [[ $reply == *SUMMARY:* ]] || return 0
+  text="$(grep '^[*`]*SUMMARY:' <<<"$reply" | tail -1 |
+    sed 's/^[*`]*SUMMARY:[*`]* *//; s/[*`]*$//')"
+  [[ -n $text ]] || return 0
+  tmux set -w -t "$1" @agent_summary "$(tr -d '\000-\037' <<<"$text" | cut -c1-240)"
+}
+
+# Kiro's SessionStart: no title flag exists, so the id is stored under the window
+# name. The pane option also tells wait_ready the TUI is up (mm included).
+hook_session() {
+  local id cwd name
+  id="$(jq -r '.session_id // ""' <<<"$1")"
+  cwd="$(jq -r '.cwd // ""' <<<"$1")"
+  [[ -n $id ]] || return 0
+  tmux set -p -t "$TMUX_PANE" @agent_session "$id"
+  name="$(tmux display -p -t "$TMUX_PANE" '#{window_name}')"
+  [[ $name != "$SELF_WINDOW" ]] || return 0
+  AGENT=kiro remember "$name" "$id" "$cwd"
+}
+
 cmd_hook() {
-  local state="$1"
-  cat >/dev/null
+  local state="$1" payload
+  payload="$(cat)"
   [[ -n ${TMUX_PANE:-} && $(tmux display -p -t "$TMUX_PANE" '#{session_name}' 2>/dev/null) == "$SESSION" ]] || return 0
+  if [[ $state == session ]]; then
+    hook_session "$payload"
+    return 0
+  fi
   # Called as waiting (permission) or asking (AskUserQuestion), a box is open;
   # anything else (prompt, tool done, stop) means it closed.
   if [[ $state == waiting || $state == asking ]]; then
@@ -756,6 +1118,7 @@ cmd_hook() {
     tmux set -wu -t "$TMUX_PANE" @agent_box
   fi
   set_state "$TMUX_PANE" "$state"
+  set_summary "$TMUX_PANE" "$state" "$payload" 2>/dev/null || true
 }
 
 # -----------------------------------------------------------------------------
@@ -778,7 +1141,7 @@ if [[ ${MIDDLEMAN_WORKER:-} == 1 ]]; then
   esac
 else
   case "${1:-}" in
-  spawn | find | name | send | key | peek | list | kill | restart | _restart | _run | session | serve | unserve | ask | menu | hook | adopt | source | backend | search | open)
+  spawn | find | name | send | key | peek | list | summary | kill | restart | _restart | _run | session | serve | unserve | ask | menu | _menu | hook | adopt | source | backend | search | open)
     cmd="$1"
     shift
     "cmd_$cmd" "$@"

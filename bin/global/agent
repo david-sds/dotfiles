@@ -7,15 +7,17 @@
 #   agent session-id NAME [DIR]
 #                         id of the session titled NAME ("" if there is none)
 #
-# AGENT_BACKEND=opencode|claude  backend (default opencode)
+# AGENT_BACKEND=opencode|claude|kiro  backend (default opencode)
 # AGENT_SESSION=ID      attach/resume that session
-# AGENT_NAME=TEXT       session title: claude -n, opencode --title on new runs
+# AGENT_NAME=TEXT       session title: claude -n, opencode --title on new runs;
+#                       ignored by kiro (the middleman stores the id by name)
 # AGENT_PROMPT=TEXT     first message when attaching
-# AGENT_SYSTEM=TEXT     extra system prompt (claude) or prompt prefix (opencode)
-# AGENT_HOOKS=JSON      claude settings holding hooks; ignored by opencode
+# AGENT_SYSTEM=TEXT     extra system prompt (claude) or prompt prefix (opencode, kiro)
+# AGENT_HOOKS=JSON      claude settings holding hooks; ignored by opencode and
+#                       kiro (kiro hooks are global, in ~/.kiro/hooks)
 # AGENT_SEED=TEXT       first prompt of a new attached session. opencode: create
 #                       it with the remembered model, then attach the TUI;
-#                       claude: used when AGENT_PROMPT is empty
+#                       claude, kiro: used when AGENT_PROMPT is empty
 
 AGENT_BACKEND="${AGENT_BACKEND:-opencode}"
 AGENT_SESSION="${AGENT_SESSION:-}"
@@ -41,6 +43,20 @@ session_id() {
       title="$(grep -o '"customTitle":"[^"]*"' "$f" | tail -1 | cut -d'"' -f4)"
       [ "${title,,}" = "${name,,}" ] && { basename "$f" .jsonl; return; }
     done < <(ls -t "$proj"/*.jsonl 2>/dev/null)
+    return 0
+    ;;
+  kiro)
+    # Kiro has no title flag: the title is set by /sessions rename, or by the
+    # middleman remembering the id. Newest main session in DIR wins.
+    local root="${KIRO_HOME:-$HOME/.kiro}/sessions"
+    [ -d "$root" ] || return 0
+    compgen -G "$root/*/sess_*/session.json" >/dev/null || return 0
+    jq -rs --arg n "${name,,}" --arg d "$dir" '
+      map(select((.parentSessionId // "") == "" and .createdReason != "subagent"
+        and ((.title // "") | ascii_downcase) == $n
+        and (((.workspacePaths // []) + (.rootPaths // [])) | index($d))))
+      | sort_by(.lastModifiedAt) | last | .id // empty' \
+      "$root"/*/sess_*/session.json 2>/dev/null || true
     return 0
     ;;
   *) echo "unknown agent: $AGENT_BACKEND" >&2; exit 2 ;;
@@ -108,6 +124,17 @@ prompt() {
     [ -z "$AGENT_SESSION" ] && [ -n "$AGENT_NAME" ] && args+=(--title "$AGENT_NAME")
     [ -n "$p" ] && args+=("$p")
     exec opencode "${args[@]}"
+    ;;
+  kiro)
+    if [ -n "$AGENT_SYSTEM" ]; then
+      if [ -n "$p" ]; then p="$AGENT_SYSTEM"$'\n\n'"$p"; else p="$AGENT_SYSTEM"; fi
+    fi
+    [ $attach -eq 1 ] && [ -z "$AGENT_SESSION" ] && [ -z "$p" ] && p="$AGENT_SEED"
+    args=(chat)
+    [ $attach -eq 0 ] && args+=(--no-interactive)
+    [ -n "$AGENT_SESSION" ] && args+=(--resume-id "$AGENT_SESSION")
+    [ -n "$p" ] && args+=("$p")
+    exec kiro-cli "${args[@]}"
     ;;
   *) echo "unknown agent: $AGENT_BACKEND" >&2; exit 2 ;;
   esac

@@ -10,6 +10,10 @@ claude)
   [[ "$TITLE" == "Claude: "* ]] && exit 0
   TITLE="Claude: $TITLE"
   ;;
+kiro-cli)
+  [[ "$TITLE" == "kiro: "* ]] && exit 0
+  TITLE="kiro: $TITLE"
+  ;;
 *) exit 0 ;;
 esac
 
